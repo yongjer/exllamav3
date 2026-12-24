@@ -906,6 +906,44 @@ pinned KV tiers): when registering a chunk fails for lack of it, the chunks alre
 keep the DMA path and the experts in the rest of the arena stream through the staged path, with
 one notice at load.
 
+### `EXL3_MOE_ARENA_DIR` (default: unset)
+
+Default for `Config.infer_params.moe_cpu_arena_dir` (`-mcad` / `--moe_cpu_arena_dir` in `model_init`).
+Back the CPU worker's expert-weight arena with temporary files in this directory instead of RAM, for
+models whose offloaded experts don't fit in system RAM. The files are mapped, so their pages are
+ordinary page cache: experts in use stay in RAM as far as it reaches, the rest is read back from the
+drive when routed to. Dynamic placement keeps the hot experts on the GPU, and a hybrid RAM tier
+(see `EXL3_MOE_ARENA_RAM_MB`) pins the next-hottest CPU experts per layer in an anonymous RAM arena
+protected from prefill/warmup page-cache scans, leaving only the cold tail on the drive. Costs: every
+load writes the spilled experts to the drive once, disk-backed chunks get no huge pages, and prefill,
+which touches nearly all experts, slows down the most. The files are unnamed and disappear with the
+worker. The directory must be on an SSD: tmpfs (often `/tmp`) is refused since it takes the RAM this
+is meant to save. Excludes `EXL3_MOE_PINNED_ARENA`.
+
+Qwen4-35B-A3B 4.17bpw on an RTX 4060 Ti with `-gs 6.7 -mcs auto -mtp -dds -cs 32768 -cq 8` (224 of 256
+experts per layer on the CPU, 13.3 GiB), RAM capped with a memory cgroup, decode over code/essay
+prompts and 17k-token prefill:
+
+| RAM for the process | Arena | Decode tok/s | Prefill tok/s |
+|---|---|---|---|
+| unlimited | RAM | 70-85 | 2230-2250 |
+| 16 GiB | RAM | does not load | |
+| 16 GiB | SSD | 62-78 | 2080-2160 |
+| 12 GiB | SSD | 51-54 | 1070 |
+| 10 GiB | SSD (disk-only, `EXL3_MOE_ARENA_RAM_MB=0`) | 39-52 (7-26 in one run out of five) | 930-960 |
+| 10 GiB | Hybrid RAM + SSD (`EXL3_MOE_ARENA_RAM_MB=auto`) | 49-67 | 1110-1130 |
+
+### `EXL3_MOE_ARENA_RAM_MB` (default: `auto`)
+
+Hot-expert RAM tier budget (in MiB) when `EXL3_MOE_ARENA_DIR` is active. CPU experts are ordered
+hottest-first per layer; up to this budget is placed in a separate anonymous RAM arena (with
+hugepage promotion, protected from prefill/warmup page-cache eviction and `mmap` read-around
+stalls), and the cold tail spills to the SSD arena. `auto` (default) uses available host memory
+(cgroup-aware) minus a 5.5 GiB headroom reserve (for Python/CUDA/KV/page-cache), or `0` when less
+than 5.5 GiB is available. An explicit integer MiB value is clamped to available memory minus
+`EXL3_HOST_MEM_RESERVE_MB`, and any allocation that trips the host memory guard automatically spills
+the remaining experts to SSD. Set to `0` to place all offloaded experts on SSD.
+
 ### `EXL3_MOE_CPU_PROMOTE` (default: `4`)
 
 Spare GPU expert slots per layer for promote-on-miss in `--moe_cpu_split` mode with the pinned
@@ -960,7 +998,9 @@ stall and the OOM killer picks a victim, and pinned pages cannot be reclaimed at
 that only take RAM for the pages actually written, so for those the guard runs on the bytes
 written, in 256 MiB steps, rather than on each whole 1 GiB chunk: a model whose experts fit no
 longer fails on its last, mostly empty chunk. Pinned (shared memfd, hugetlb) and Windows chunks
-are committed up front and keep the per-chunk check.
+are committed up front and keep the per-chunk check. Inside a cgroup v2 memory limit (containers,
+systemd units) the room left under the limit counts as available where it is the smaller one.
+Disk-backed chunks (`EXL3_MOE_ARENA_DIR`) are not checked.
 
 ### `EXL3_MOE_CPU_LOAD_BATCH` (default: `32`)
 

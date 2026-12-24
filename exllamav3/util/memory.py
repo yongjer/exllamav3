@@ -593,13 +593,49 @@ def format_vram_report(reports: list[VRAMDeviceReport], color: bool = True, unit
 
 # Host (system) memory guard for large CPU allocations. EXL3_HOST_MEM_RESERVE_MB (default 2048) is
 # kept free on top of the request; 0 disables the check.
+def _cgroup_memory_available(proc_cgroup = "/proc/self/cgroup", root = "/sys/fs/cgroup") -> int | None:
+    """Bytes this process can still allocate under its cgroup v2 memory limits (containers, systemd units), None
+    without a limit. /proc/meminfo describes the whole machine even inside a container, and going over the limit
+    gets the process killed. Page cache charged to the group is reclaimed first, so it counts as available"""
+    import os
+    try:
+        with open(proc_cgroup) as f:
+            path = next((l.rstrip("\n")[3:] for l in f if l.startswith("0::")), None)
+    except OSError:
+        return None
+    if path is None:
+        return None
+    available = None
+    # The limits of all ancestors apply
+    parts = [p for p in path.split("/") if p and p != ".."]
+    for depth in range(len(parts), -1, -1):
+        group = os.path.join(root, *parts[:depth])
+        try:
+            with open(os.path.join(group, "memory.max")) as f:
+                limit = f.read().strip()
+            if limit == "max":
+                continue
+            with open(os.path.join(group, "memory.current")) as f:
+                current = int(f.read())
+            with open(os.path.join(group, "memory.stat")) as f:
+                stat = dict(l.split() for l in f)
+        except (OSError, ValueError):
+            continue
+        cache = int(stat.get("active_file", 0)) + int(stat.get("inactive_file", 0))
+        left = max(0, int(limit) - current + cache)
+        available = left if available is None else min(available, left)
+    return available
+
+
 def host_memory_available() -> int | None:
-    """Bytes of host memory the kernel considers available, None when unknown"""
+    """Bytes of host memory the kernel considers available to this process, None when unknown"""
     try:
         with open("/proc/meminfo") as f:
             for line in f:
                 if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024
+                    available = int(line.split()[1]) * 1024
+                    limited = _cgroup_memory_available()
+                    return available if limited is None else min(available, limited)
     except OSError:
         pass
     try:
@@ -631,7 +667,7 @@ def check_host_memory(nbytes: int, what: str):
         raise RuntimeError(
             f"{what} needs {nbytes >> 20} MiB of host memory, but only {avail >> 20} MiB is available "
             f"and EXL3_HOST_MEM_RESERVE_MB = {reserve_mb} MiB is kept free. Lower the amount of data held "
-            f"in host memory (fewer offloaded experts, no --ngram_ram, ...) or set "
+            f"in host memory (fewer offloaded experts, --moe_cpu_arena_dir, no --ngram_ram, ...) or set "
             f"EXL3_HOST_MEM_RESERVE_MB=0 to skip this check."
         )
 

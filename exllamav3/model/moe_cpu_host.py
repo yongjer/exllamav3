@@ -11,7 +11,7 @@ from ..util.backend import MOE_MEMOPS
 from ..util.device_copy import host_to_device
 from ..util.misc import Cleanupper, install_parent_death_signal
 from ..util.shm import check_shm_capacity
-from ..util.memory import check_host_memory, windows_memory_status
+from ..util.memory import check_host_memory, host_memory_available, windows_memory_status
 from .moe_cpu_affinity import (plan_host_cpus, parse_host_lps, default_worker_threads,
                               apply_process_affinity, process_cpus,
                               set_host_torch_threads_cap, sync_host_torch_threads)
@@ -559,11 +559,14 @@ class _HugeArena:
     WIN32_LARGE_FLOOR = 64 << 20   # smallest MEM_LARGE_PAGES chunk worth having (Windows)
     CHECK_STEP = 256 << 20   # host-memory guard granularity for lazily committed chunks
 
-    def __init__(self, shared = False, huge = "", conn = None):
+    def __init__(self, shared = False, huge = "", conn = None, disk_dir = None):
         """shared: back each chunk with shared memory and publish it over `conn` as
         ("chunk", index, size, name) so the parent can map the same pages and page-lock them
         for DMA: Linux sends a memfd descriptor after the message (SCM_RIGHTS, name = None),
-        Windows a named pagefile section. huge: "2m"/"1g" requests hugetlbfs memfds (Linux)."""
+        Windows a named pagefile section. huge: "2m"/"1g" requests hugetlbfs memfds (Linux).
+        disk_dir: back each chunk with an unnamed temporary file there, see _new_disk_chunk."""
+        assert not (shared and disk_dir), "a disk-backed arena cannot be page-locked"
+        self.disk_dir = disk_dir
         self.shared = shared
         self.huge = huge
         self.conn = conn
@@ -574,7 +577,7 @@ class _HugeArena:
         # writes, and the last chunk of a load is usually mostly unused, so the host-memory
         # guard runs on bytes written (in CHECK_STEP slices) rather than on whole chunks.
         # Shared, hugetlb and Windows chunks are committed up front and keep the per-chunk check
-        self.lazy = not shared and os.name != "nt"
+        self.lazy = not shared and not disk_dir and os.name != "nt"
         self.written = 0
         self.checked = 0
         self.win32_large_bytes = 0   # bytes of chunks backed by MEM_LARGE_PAGES (Windows)
@@ -582,13 +585,33 @@ class _HugeArena:
         # attempt: the size the last chunk was served at, or below the smallest size that failed
         self.win32_large_ceiling = None
 
+    def _new_disk_chunk(self, size):
+        """A chunk mapped from a temporary file (deleted by the system when the worker ends). Its pages are ordinary
+        page cache: the kernel keeps the experts in use in RAM as far as it reaches, drops the others once they are
+        written back, and reads them again on access, so the arena no longer has to fit in RAM"""
+        import mmap, tempfile
+        try:
+            with tempfile.TemporaryFile(prefix = "exl3_moe_arena_", dir = self.disk_dir) as f:
+                if hasattr(os, "posix_fallocate"):
+                    # A full disk fails here instead of with SIGBUS on a later write
+                    os.posix_fallocate(f.fileno(), 0, size)
+                else:
+                    f.truncate(size)
+                return mmap.mmap(f.fileno(), size)      # shared and writable on every platform
+        except OSError as e:
+            raise RuntimeError(
+                f"CPU MoE disk arena: cannot allocate a {size >> 20} MiB file in {self.disk_dir} ({e.strerror})"
+            ) from e
+
     def _new_chunk(self, min_bytes):
         import mmap, os
         size = max(self.CHUNK_BYTES, (min_bytes + (2 << 20) - 1) & ~((2 << 20) - 1))
-        if not self.lazy:
+        if not self.lazy and not self.disk_dir:
             check_host_memory(size, f"CPU MoE expert arena chunk {len(self.chunks)} "
                                     f"({(sum(len(c) for c in self.chunks) + size) >> 20} MiB in total)")
-        if self.shared and os.name == "nt":
+        if self.disk_dir:
+            m = self._new_disk_chunk(size)
+        elif self.shared and os.name == "nt":
             # Named pagefile-backed section as a plain mmap (a SharedMemory owner's finalizer
             # trips on the layer tensors' exports at worker exit). It charges commit and gets
             # page-locked by the parent, so both free RAM and commit must cover the chunk
@@ -695,7 +718,7 @@ class _HugeArena:
         per-layer progress. Best-effort: silently leaves chunks at 4K pages if collapse fails or
         the kernel doesn't support it."""
         import mmap, os, time
-        if not TUNING.arena_hugepage:
+        if not TUNING.arena_hugepage or self.disk_dir:
             return
         if os.name == "nt":
             # MEM_LARGE_PAGES is decided at VirtualAlloc time (see _new_chunk); there is no
@@ -756,8 +779,50 @@ class _HugeArena:
         return dst.view(tensor.dtype).view(tensor.shape)
 
 
+def check_arena_dir(path):
+    """Raise unless `path` can hold a disk-backed arena: on tmpfs it would take the RAM it is meant to save"""
+    if not os.path.isdir(path):
+        raise ValueError(f"CPU MoE disk arena: {path} is not a directory")
+    if not os.access(path, os.W_OK | os.X_OK):
+        raise ValueError(f"CPU MoE disk arena: {path} is not writable")
+    try:
+        with open("/proc/self/mountinfo") as f:
+            mounts = [l.split(" - ", 1) for l in f if " - " in l]
+    except OSError:
+        return
+    real, best = os.path.realpath(path), ("", "")
+    for left, right in mounts:
+        fields = left.split()
+        if len(fields) < 5 or not right.strip():
+            continue
+        mount = fields[4].replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
+        if (real == mount or real.startswith(mount.rstrip("/") + "/")) and len(mount) >= len(best[0]):
+            best = (mount, right.split()[0])
+    if best[1] in ("tmpfs", "ramfs"):
+        raise ValueError(f"CPU MoE disk arena: {path} is on {best[1]}, which is held in RAM. Use a directory on an SSD")
+
+
+def _disk_arena_ram_budget() -> int:
+    """Host RAM budget (bytes) to pin the hottest CPU experts per layer in anonymous RAM when
+    using a disk-backed arena (moe_cpu_arena_dir). Controlled by EXL3_MOE_ARENA_RAM_MB:
+      - 'auto' (default): available host RAM (cgroup-aware) minus 5.5 GiB headroom for
+        parent+child anonymous growth and OS page cache for cold SSD experts / n-gram tables.
+      - '0' / 'off': disable the hot RAM tier (100% disk arena).
+      - positive integer (MiB): explicit cap, clamped to leave at least 2 GiB free."""
+    raw = os.environ.get("EXL3_MOE_ARENA_RAM_MB", "auto").strip().lower()
+    if raw in ("0", "false", "off", "no", ""):
+        return 0
+    avail = host_memory_available()
+    if raw == "auto":
+        if avail is None:
+            return 0
+        return max(0, avail - (5632 << 20))
+    req = max(0, int(raw)) << 20
+    return min(req, max(0, avail - (2048 << 20))) if avail is not None else req
+
+
 def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False, huge = "", cpus = None,
-                        pin_siblings = False):
+                        arena_dir = None, pin_siblings = False):
     """
     Child entry point: receives ("layer", spec) messages, loading each layer's expert tensors
     (deferred, multithreaded) and acking, until ("start", shm_name, layout) switches it into the
@@ -803,8 +868,19 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
             print(f" -- worker: entered main at {t_entry:.3f}, checkpoint index ready at {time.time():.3f} "
                   f"({time.time() - t_entry:.2f} s)", flush = True)
         cpu = torch.device("cpu")
-        # Pinned mode: memfd-backed chunks, published to the parent as they are created
-        arena = _HugeArena(shared = pinned, huge = huge, conn = conn if pinned else None)
+        # Pinned mode: memfd-backed chunks, published to the parent as they are created.
+        # Hybrid disk mode: hottest CPU experts per layer land in an anonymous RAM arena (protected
+        # from prefill/warmup page-cache scans and mmap read-around stalls), spilling the cold tail
+        # to the SSD arena (and automatically spilling to SSD if the RAM guard trips).
+        arena = _HugeArena(shared = pinned, huge = huge, conn = conn if pinned else None,
+                            disk_dir = arena_dir)
+        hot_ram_total = _disk_arena_ram_budget() if (arena_dir and not pinned and not pin_siblings) else 0
+        ram_arena = _HugeArena() if hot_ram_total > 0 else None
+        ram_full = False
+        ram_used_total = 0
+        disk_used_total = 0
+        ram_experts_total = 0
+        disk_experts_total = 0
 
         def fetch(keys):
             out = []
@@ -822,39 +898,80 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
         # K8 on the AVX-512 tiers)
         swz = TUNING.swizzle
 
-        def rehome_trellis(t):
+        def rehome_trellis(target_arena, t):
             grp = cext.exl3_moe_cpu_swizzle_group(t.shape[2] / 16.0) if swz else 0
             pln = grp and cext.exl3_moe_cpu_planar_layout(t.shape[2] / 16.0)
-            return arena.rehome(t, band_swizzle = grp, planar = pln)
+            return target_arena.rehome(t, band_swizzle = grp, planar = pln)
 
         def nbytes(t):
             return t.numel() * t.element_size()
 
-        def rehome_experts(g, u, d):
+        def rehome_experts(g, u, d, layer_ram_state = None):
             """Per expert: the gate/up/down trellis tensors back to back (one contiguous
             expert block in (g, u, d) order, the layout the stager produces and the DMA unit
             of the pinned-arena streamed path), then the small aux tensors. Returns the
             per-projection lists and the per-expert (chunk, byte offset) of each block."""
+            nonlocal ram_full, ram_used_total, disk_used_total, ram_experts_total, disk_experts_total
             gs, us, ds, blocks, auxlocs = [], [], [], [], []
             for e in range(len(u)):
                 projs = ([g[e]] if g else []) + [u[e], d[e]]
                 total = sum(nbytes(t[0]) for t in projs)
                 assert all(nbytes(t[0]) % 64 == 0 for t in projs), "trellis size not 64-byte aligned"
-                blocks.append(arena.reserve(total))
-                trellis = [rehome_trellis(t[0]) for t in projs]
-                # The aux tensors' (chunk, offset, bytes) go to the parent with the block: a demotion
-                # (promote-on-miss) writes an expert's suh/svh/bias into the arena from the GPU
-                aux, locs = [], []
-                for t in projs:
-                    pa, pl = [], []
-                    for a in (t[1], t[2], t[3]):
-                        if a is None or a.numel() == 0:
-                            pl.append(None)
-                        else:
-                            pl.append(arena.reserve(nbytes(a)) + (nbytes(a),))
-                        pa.append(arena.rehome(a))
-                    aux.append(tuple(pa))
-                    locs.append(pl)
+                aux_total = sum(nbytes(a) for t in projs for a in (t[1], t[2], t[3]) if a is not None and a.numel() > 0)
+                expert_total = total + aux_total
+                use_ram = (
+                    ram_arena is not None
+                    and not ram_full
+                    and layer_ram_state is not None
+                    and layer_ram_state[0] + expert_total <= layer_ram_state[1]
+                    and ram_used_total + expert_total <= hot_ram_total
+                )
+                target = ram_arena if use_ram else arena
+                try:
+                    blk = target.reserve(total)
+                    trellis = [rehome_trellis(target, t[0]) for t in projs]
+                    # The aux tensors' (chunk, offset, bytes) go to the parent with the block: a demotion
+                    # (promote-on-miss) writes an expert's suh/svh/bias into the arena from the GPU
+                    aux, locs = [], []
+                    for t in projs:
+                        pa, pl = [], []
+                        for a in (t[1], t[2], t[3]):
+                            if a is None or a.numel() == 0:
+                                pl.append(None)
+                            else:
+                                pl.append(target.reserve(nbytes(a)) + (nbytes(a),))
+                            pa.append(target.rehome(a))
+                        aux.append(tuple(pa))
+                        locs.append(pl)
+                except (RuntimeError, OSError):
+                    if not use_ram:
+                        raise
+                    # Host RAM guard or anonymous mmap failed: keep ram_arena so chunks already
+                    # filled still get hugepage promotion, and spill this & remaining experts to SSD
+                    ram_full = True
+                    use_ram = False
+                    target = arena
+                    blk = target.reserve(total)
+                    trellis = [rehome_trellis(target, t[0]) for t in projs]
+                    aux, locs = [], []
+                    for t in projs:
+                        pa, pl = [], []
+                        for a in (t[1], t[2], t[3]):
+                            if a is None or a.numel() == 0:
+                                pl.append(None)
+                            else:
+                                pl.append(target.reserve(nbytes(a)) + (nbytes(a),))
+                            pa.append(target.rehome(a))
+                        aux.append(tuple(pa))
+                        locs.append(pl)
+                if use_ram:
+                    layer_ram_state[0] += expert_total
+                    ram_used_total += expert_total
+                    ram_experts_total += 1
+                elif arena_dir:
+                    disk_used_total += expert_total
+                    disk_experts_total += 1
+                blocks.append(blk)
                 auxlocs.append(locs)
                 if g:
                     gs.append((trellis[0],) + aux[0])
@@ -918,6 +1035,8 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
                 spec = msg[1]
                 num_experts = len(spec["up_keys"])
                 batch = TUNING.load_batch_experts or num_experts
+                layer_ram_budget = int(spec.get("hot_ram_bytes", 0))
+                layer_ram_state = [0, layer_ram_budget] if layer_ram_budget > 0 else None
                 g, u, d, blocks, auxlocs = [], [], [], [], []
                 pending = None
                 def collect(fut):
@@ -939,7 +1058,7 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
                     # The copy runs on the rehome thread while the next batch is fetched
                     if pending is not None:
                         collect(pending)
-                    pending = rehome_pool.submit(rehome_experts, bg, bu, bd)
+                    pending = rehome_pool.submit(rehome_experts, bg, bu, bd, layer_ram_state)
                 if pending is not None:
                     collect(pending)
                 cext.exl3_moe_cpu_make_layer(
@@ -1012,12 +1131,20 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
         )
         worker.start()
 
+        if arena_dir and ram_experts_total > 0:
+            print(f" -- CPU MoE hybrid arena: {ram_used_total / 2**30:.2f} GiB hot experts in RAM "
+                  f"({ram_experts_total} experts), {disk_used_total / 2**30:.2f} GiB on SSD "
+                  f"({disk_experts_total} experts)", flush = True)
         # Hugepage promotion runs off the startup path: MADV_COLLAPSE is synchronous and copies
         # the whole arena into 2 MiB pages (tens of seconds for a 50+ GiB arena, minutes when
         # free memory is fragmented and the kernel has to compact first), and the parent's
         # startup wait must not depend on it. Page migration is transparent to the compute
         # threads, so the worker serves requests on 4K pages until each chunk lands
-        threading.Thread(target = arena.promote_hugepages, daemon = True).start()
+        def _promote_all():
+            arena.promote_hugepages()
+            if ram_arena is not None:
+                ram_arena.promote_hugepages()
+        threading.Thread(target = _promote_all, daemon = True).start()
 
         while True:
             msg = inbox.get()
@@ -1096,6 +1223,9 @@ def set_moe_cpu_hot(config, text, draft):
 
 class MoeCpuHost:
 
+    arena_dir = None
+    arena_ram_budget = 0
+
     @classmethod
     def for_config(cls, config):
         """The worker host of this config's component (infer_params.moe_cpu_component), created
@@ -1155,6 +1285,23 @@ class MoeCpuHost:
         # like the worker's chunk list, and per layer the per-expert (chunk, byte offset) of its
         # contiguous [gate | up | down] trellis block
         self.pinned = bool(getattr(config.infer_params, "moe_cpu_pinned_arena", TUNING.pinned_arena))
+        # Disk-backed arena (config.infer_params.moe_cpu_arena_dir), for experts that don't fit in RAM
+        self.arena_dir = getattr(config.infer_params, "moe_cpu_arena_dir", None)
+        self.arena_ram_budget = 0
+        if self.arena_dir:
+            if self.pinned:
+                raise ValueError("moe_cpu_arena_dir and moe_cpu_pinned_arena are mutually exclusive: page-locked "
+                                 "experts always take RAM")
+            check_arena_dir(self.arena_dir)
+            self.arena_ram_budget = _disk_arena_ram_budget() if self.component == "text" else 0
+        num_layers = max(1, int(getattr(config, "num_hidden_layers", 1) or 1))
+        offload_n = int(getattr(config.infer_params, "moe_cpu_offload", 0) or 0)
+        split_cap = int(os.environ.get("EXL3_MOE_CPU_SPLIT_LAYERS", "0") or 0)
+        if offload_n > 0:
+            num_layers = min(num_layers, offload_n)
+        elif split_cap > 0:
+            num_layers = min(num_layers, split_cap)
+        self._num_moe_layers = max(1, num_layers)
         self.arena_maps = []
         self.arena_views = []
         # Chunks are registered in order; the first one the driver refuses for lack of page-locked
@@ -1174,13 +1321,16 @@ class MoeCpuHost:
     def _spawn(self):
         if self.proc is not None:
             return
+        if self.arena_dir and not self.pinned and self.component == "text":
+            # Refresh on every spawn so a cached host reloaded after freeing RAM isn't stuck on a stale budget
+            self.arena_ram_budget = _disk_arena_ram_budget()
         ctx = multiprocessing.get_context("spawn")
         self.conn, child_conn = ctx.Pipe(duplex = True)
         self.proc = ctx.Process(
             target = _moe_cpu_child_main,
             args = (child_conn, self.model_dir, self.threads, self.stage_threads,
                     self.pinned, TUNING.arena_huge if self.pinned else "", _HOST_ORIG_CPUS,
-                    self.component != "text"),
+                    self.arena_dir, self.component != "text"),
             daemon = True,
         )
         self.proc.start()
@@ -1412,6 +1562,7 @@ class MoeCpuHost:
             num_experts = len(up_keys),
             proj_dims = proj_dims,
             interm_fp32 = interm_fp32,      # resident experts' gate/up output dtype (BlockSparseMLP interm_dtype)
+            hot_ram_bytes = self.arena_ram_budget // self._num_moe_layers if self.arena_ram_budget > 0 else 0,
         )
         if proj_dims is not None:
             # Deterministic per-expert byte layout (gate, up, down), mirrored by the worker's

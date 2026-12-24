@@ -299,34 +299,44 @@ class Model(Model_TPMixin, Model_LSMixin):
             return torch.tensor([[rng.randrange(vocab) for _ in range(n)] for _ in range(b)], dtype = torch.long)
 
         # Families: (label, bsz, cache rows per sequence (multiple of PAGE_SIZE), [(q_len, history), ...]).
-        # Steps of a family share recurrent states and advance the position; each family starts at 0
+        # Steps of a family share recurrent states and advance the position; each family starts at 0.
+        # On a disk-backed CPU MoE arena, large random prefill passes scan the entire SSD arena
+        # repeatedly (tens of GB of refaults, ~20s load overhead) and evict hot experts before the
+        # first request; keep only small decode/spec-verify passes so CUDA graphs & kernels compile
+        # without thrashing the page cache.
+        ip = getattr(self.config, "infer_params", None)
+        disk_arena = bool(getattr(ip, "moe_cpu_arena_dir", None)) and bool(
+            getattr(ip, "moe_cpu_split", 0) or getattr(ip, "moe_cpu_offload", 0)
+        )
         families = []
         if cache is None:
-            for n in (1, 2, 4, 8, 16, 32, 48, 64, max_chunk_size):
+            row_sizes = (1, 2, 4, 8, 16) if disk_arena else (1, 2, 4, 8, 16, 32, 48, 64, max_chunk_size)
+            for n in row_sizes:
                 families.append((f"rows {n}", 1, None, [(n, False)]))
         else:
             cap = cache.max_num_tokens
             def rup(n):
                 return -(-n // PAGE_SIZE) * PAGE_SIZE
             chunk = min(max_chunk_size, cap)
-            for n in (1, 2, 4, 8, 16, 32, 48, 64):
+            row_sizes = (1, 2, 4, 8, 16) if disk_arena else (1, 2, 4, 8, 16, 32, 48, 64)
+            for n in row_sizes:
                 if rup(n) <= cap:
                     families.append((f"rows {n}", 1, rup(n), [(n, False)]))
-            if chunk > 16:
+            if not disk_arena and chunk > 16:
                 families.append((f"chunk {chunk}", 1, rup(chunk), [(chunk, False)]))
             # Multi-token steps beyond the recurrent history the cache reserves would assert
             q_hist = min(max_q_len, cache.max_history + 1)
-            pre = min(32, PAGE_SIZE - max_q_len - 2)
+            pre = min(8 if disk_arena else 32, PAGE_SIZE - max_q_len - 2)
             steps = [(pre, False), (1, False)] + ([(q_hist, True)] if q_hist > 1 else [])
             bsz = min(max_batch_size, cap // PAGE_SIZE)
             # Recurrent models take one state slot per sequence; the cache's slot pool (its
             # max_batch_size) bounds the batched family
             if recurrent:
                 bsz = min(bsz, len(cache.free_list))
-            if bsz > 1:
+            if bsz > 1 and not disk_arena:
                 families.append((f"batch {bsz} decode", bsz, PAGE_SIZE, steps))
             families.append(("batch 1 decode", 1, PAGE_SIZE, steps))
-            if long_context and chunk > 16:
+            if not disk_arena and long_context and chunk > 16:
                 span = rup(chunk + 64 + 1 + max_q_len)
                 if span <= cap:
                     families.append((f"long context {chunk}", 1, span, [(chunk, False), (64, False), (1, False)]))
