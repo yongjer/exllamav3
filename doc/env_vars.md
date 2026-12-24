@@ -555,6 +555,14 @@ takes one mode or the other, and N counts against that component's own number of
 per layer. A draft model or MTP head stays entirely on the GPU unless it is given a setting of
 its own.
 
+`-mcs auto` (`EXL3_MOE_CPU_SPLIT=auto`) finds N for the main model: the smallest split with which the
+model, its cache and its working memory fit the VRAM budget (`-gs`, or all free VRAM less the reserve).
+The checkpoint headers give a first guess, and the autosplit loader's own measurements correct it, so
+the first load of a configuration may take a few attempts. The result is remembered per model, cache
+and budget in `~/.cache/exllamav3/moe_cpu_split`, and later loads start from it. Loading fails with a
+message if the experts that would have to leave the GPU don't fit in the available system RAM.
+Main model in layer-split mode only.
+
 These knobs are collected in `exllamav3/model/moe_cpu_host.py`'s `MoeCpuTuning` class (read once
 from the environment at import); for a same-process sweep, mutate fields on the module-level
 `TUNING` singleton before constructing a model instead of setting env vars. Layout policy is an

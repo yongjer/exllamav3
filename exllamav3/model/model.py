@@ -665,11 +665,24 @@ class Model(Model_TPMixin, Model_LSMixin):
             attention input and output across. Default: the first device of the split
         """
 
+        load_args = {k: v for k, v in locals().items() if k != "self"}
+
         if self.caps.get("load_with_target"):
             raise RuntimeError(
                 f"{self.config.architecture} loads with its target model: pass it as draft_model to the target's "
                 f"load() instead of loading it on its own"
             )
+        from .moe_cpu_autosplit import AUTO_SPLIT, load_auto_split
+        if (
+            self.config.infer_params.moe_cpu_split == AUTO_SPLIT
+            and getattr(self, "component", "text") == "text"
+            and not tensor_p
+        ):
+            if device is not None:
+                raise ValueError("moe_cpu_split = auto sizes the split for a VRAM budget: use reserve_per_device or "
+                                 "use_per_device instead of a single device")
+            yield from load_auto_split(self, load_args)
+            return
         attached = None
         with_draft = draft_model is not None and draft_model.caps.get("load_with_target")
         if with_draft:

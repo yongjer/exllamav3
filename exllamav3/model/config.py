@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from ..util.rope import RopeSettings, RopeStyle
 from ..loader import SafetensorsCollection
 from ..util.file import read_dict, no_value, no_default
+from .moe_cpu_autosplit import parse_split
 import uuid
 
 @dataclass
@@ -52,7 +53,8 @@ class InferParams:
         # budgets, and a component takes one or the other: a draft component sharing this config
         # stays on the GPU unless it is given a split of its own, sized for its own expert count.
         # Layer-split mode only; requires mul1-codebook experts
-        self.moe_cpu_split = int(os.environ.get("EXL3_MOE_CPU_SPLIT", 0))
+        # -1 (AUTO_SPLIT) picks the smallest split that fits the VRAM budget at load
+        self.moe_cpu_split = parse_split(os.environ.get("EXL3_MOE_CPU_SPLIT", 0))
         self.draft_moe_cpu_split = 0
         # Pinned expert arena for the CPU worker: the worker's expert weights live in
         # shared chunks the parent maps and page-locks, so streamed prefill DMAs expert blocks

@@ -297,11 +297,16 @@ class Model_LSMixin(ABC):
         # is closed when its remaining headroom no longer covers the largest one seen
         device_budget = {}
         max_transient = {}
+        # Outcome of this load for callers that size a budget by it (moe_cpu_autosplit.py)
+        self.autosplit_report = report = {
+            "failed_module": None, "headroom": {}, "max_transient": max_transient
+        }
         # Physical margin on top of the largest measured transient: the measure is per module,
         # while a real forward also carries what the caller keeps live around it (recurrent
         # test states, gathered embeddings, allocator slack), so a device packed to exactly one
         # transient of headroom fails on the first real chunk
         autosplit_margin = int(os.environ.get("EXL3_AUTOSPLIT_MARGIN_MB", 256)) << 20
+        autosplit_margin += getattr(self, "autosplit_extra_margin", 0)
         autosplit_prepare = os.environ.get("EXL3_AUTOSPLIT_PREPARE", "1") != "0"
 
         # Modules the architecture pins to one device (caps["attn_device"]: attention layers that read
@@ -600,6 +605,7 @@ class Model_LSMixin(ABC):
                         free_mem()
                         current_device_i += 1
                         if current_device_i >= len(active_devices):
+                            report["failed_module"] = idx
                             raise RuntimeError("Insufficient VRAM in split for model and cache")
                         continue
 
@@ -610,6 +616,15 @@ class Model_LSMixin(ABC):
             if generator: yield len(modules), len(modules)
 
             dummy_state = None
+            # What each device could still take under the same two checks that close a device above
+            for i in touched_devices:
+                allocated = torch.cuda.memory_allocated(i)
+                reusable = device_mem_info(i)[0] + torch.cuda.memory_reserved(i) - allocated
+                transient = max_transient.get(i, 0)
+                report["headroom"][i] = min(
+                    device_budget[i] - allocated - transient,
+                    reusable - transient - autosplit_margin,
+                )
             if verbose:
                 for i in touched_devices:
                     print(f" -- autosplit: cuda:{i} largest measured transient {max_transient.get(i, 0) >> 20} MiB, "
