@@ -235,7 +235,8 @@ struct BC_Attention
         // yp: padded o_proj output, only when hidden_size_padded > hidden_size
         at::Tensor q, kv, o, partial_o, partial_ml, gate_a, gate_b, xp, yp;
         at::Tensor q2, q4, k4, v4, o2, o4, qg2, g2;
-        at::Tensor qkv_c_ptrs;   // sliced bundle: per-slice output pointers into the statics
+        at::Tensor qkv_c_ptrs;             // sliced bundle: per-slice output pointers into the statics
+        at::Tensor qkv_c_ptrs_pin;         // pinned host mirror so configure_slot_qsa/extras patch async without DtoH/pageable sync
 
         std::shared_ptr<TritonKernel> k_split;
         std::shared_ptr<TritonKernel> k_combine;   // null when num_splits == 1

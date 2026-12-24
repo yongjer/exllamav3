@@ -485,7 +485,8 @@ void BC_Attention::configure_slot
         const at::Tensor& meta = qkv_meta.value();
         int slices = (int) meta.size(1);
         auto target = meta.accessor<int, 2>();
-        std::vector<int64_t> ptrs(slices);
+        s.qkv_c_ptrs_pin = at::empty({slices}, at::TensorOptions().dtype(at::kLong).pinned_memory(s.q.is_cuda()));
+        int64_t* ptrs = s.qkv_c_ptrs_pin.data_ptr<int64_t>();
         at::Tensor kv2 = s.kv.view({2, R, num_kv_heads * head_dim});
         for (int j = 0; j < slices; ++j)
         {
@@ -504,7 +505,8 @@ void BC_Attention::configure_slot
             }
             ptrs[j] = base ? (int64_t) ((half*) base + target[1][j]) : 0;
         }
-        s.qkv_c_ptrs = at::tensor(ptrs, at::TensorOptions().dtype(at::kLong)).to(s.q.device());
+        s.qkv_c_ptrs = at::empty({slices}, at::TensorOptions().dtype(at::kLong).device(s.q.device()));
+        s.qkv_c_ptrs.copy_(s.qkv_c_ptrs_pin, /*non_blocking=*/true);
     }
 
     // Split / combine grid width: the row layout is the Python side's (triton_paged.decode_row_layout),
@@ -592,12 +594,11 @@ void BC_Attention::configure_slot_qsa
     {
         const at::Tensor& meta = qkv_meta.value();
         auto target = meta.accessor<int, 2>();
-        at::Tensor ptrs = s.qkv_c_ptrs.cpu();
-        auto p = ptrs.accessor<int64_t, 1>();
+        int64_t* ptrs = s.qkv_c_ptrs_pin.data_ptr<int64_t>();
         for (int j = 0; j < (int) meta.size(1); ++j)
             if (target[0][j] == 5)
-                p[j] = (int64_t) ((half*) s.qsa_qk.data_ptr() + target[1][j]);
-        s.qkv_c_ptrs = ptrs.to(s.q.device());
+                ptrs[j] = (int64_t) ((half*) s.qsa_qk.data_ptr() + target[1][j]);
+        s.qkv_c_ptrs.copy_(s.qkv_c_ptrs_pin, /*non_blocking=*/true);
     }
 
     if (regime == 1)
@@ -779,12 +780,11 @@ void BC_Attention::configure_slot_extras
         // The bundle's relative-state slices write into this slot's static
         const at::Tensor& meta = qkv_meta.value();
         auto target = meta.accessor<int, 2>();
-        at::Tensor ptrs = s.qkv_c_ptrs.cpu();
-        auto p = ptrs.accessor<int64_t, 1>();
+        int64_t* ptrs = s.qkv_c_ptrs_pin.data_ptr<int64_t>();
         for (int j = 0; j < (int) meta.size(1); ++j)
             if (target[0][j] == 4)
-                p[j] = (int64_t) ((half*) s.rel_st.data_ptr() + target[1][j]);
-        s.qkv_c_ptrs = ptrs.to(s.q.device());
+                ptrs[j] = (int64_t) ((half*) s.rel_st.data_ptr() + target[1][j]);
+        s.qkv_c_ptrs.copy_(s.qkv_c_ptrs_pin, /*non_blocking=*/true);
     }
 }
 
