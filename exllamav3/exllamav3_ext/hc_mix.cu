@@ -689,20 +689,61 @@ __device__ __forceinline__ int4 gr_ld_cs_i4(const int4* p)
 #endif
 }
 
-template <int H, int BLOCK_T, int UNROLL, int RB, bool WEIGHTED, bool FOLD_APPLY, typename Y_T>
+// Projection table element types of the decode kernels: half, or uint8_t for int8 weights stored as q + 128 with a
+// scale per dot product (applied to the finished sum, so the inner loops are the same for both). A raw load covers
+// 8 consecutive weights; gr_unpack turns it into 8 halves. Loads and unpacking are separate steps so that callers can
+// keep loads in flight ahead of their use.
+template <typename W_T> struct GrTable;
+
+template <> struct GrTable<half>
+{
+    using raw = int4;
+    static __device__ __forceinline__ raw zero() { return make_int4(0, 0, 0, 0); }
+    static __device__ __forceinline__ raw load(const half* base, size_t i8) { return gr_ld_cs_i4((const int4*) base + i8); }
+    static __device__ __forceinline__ int4 unpack(raw v) { return v; }
+};
+
+#if !defined(USE_ROCM)
+template <> struct GrTable<uint8_t>
+{
+    using raw = uint2;
+    static __device__ __forceinline__ raw zero() { return make_uint2(0x80808080u, 0x80808080u); }
+    static __device__ __forceinline__ raw load(const uint8_t* base, size_t i8)
+    {
+        uint2 v;
+        asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"((const uint2*) base + i8));
+        return v;
+    }
+    // Byte b under the high byte 0x64 is the half 1024 + b; subtracting 1024 + 128 is exact
+    static __device__ __forceinline__ int pair(uint32_t v, uint32_t sel)
+    {
+        const uint32_t bits = __byte_perm(v, 0x64646464u, sel);
+        const uint32_t bias = 0x64806480u;
+        half2 h = __hsub2(*reinterpret_cast<const half2*>(&bits), *reinterpret_cast<const half2*>(&bias));
+        return *reinterpret_cast<const int*>(&h);
+    }
+    static __device__ __forceinline__ int4 unpack(raw v)
+    {
+        return make_int4(pair(v.x, 0x4140u), pair(v.x, 0x4342u), pair(v.y, 0x4140u), pair(v.y, 0x4342u));
+    }
+};
+#endif
+
+template <int H, int BLOCK_T, int UNROLL, int RB, bool WEIGHTED, bool FOLD_APPLY, typename Y_T, typename W_T = half>
 __global__ __launch_bounds__(BLOCK_T)
 void gr_dots_decode_kernel
 (
     const float* __restrict__ streams,   // (R, H, D)
     const float* __restrict__ wstreams,  // (R, H, D) or null
-    const half* __restrict__ fn,         // (M, H, D)
+    const W_T* __restrict__ fn,          // (M, H, D)
     const half* __restrict__ wn,         // (H, D)
     const Y_T* __restrict__ y_prev,      // (R, D) or null (FOLD_APPLY)
     const float* __restrict__ post_prev, // (R, H) or null (FOLD_APPLY)
     float* __restrict__ dots,            // (R, M + 1, H)
     const int M,
     const int D,
-    const int R_arg
+    const int R_arg,
+    const float* __restrict__ fn_scale   // (M, H) for uint8_t fn
 )
 {
     const int R = (RB == 1) ? 1 : R_arg;
@@ -718,7 +759,7 @@ void gr_dots_decode_kernel
     {
         const int j = bid / H;
         const int h = bid - j * H;
-        const int4* f8 = (const int4*) (fn + ((size_t) j * H + h) * D);
+        const W_T* f8 = fn + ((size_t) j * H + h) * D;
         const int4* w8 = (const int4*) (wn + (size_t) h * D);
         const float* dsrc = WEIGHTED ? wstreams : streams;
         const int stride = BLOCK_T * UNROLL;
@@ -740,12 +781,12 @@ void gr_dots_decode_kernel
 
         for (int c0 = 0; c0 < D8; c0 += stride)
         {
-            int4 pk[UNROLL];
+            typename GrTable<W_T>::raw pk[UNROLL];
             #pragma unroll
             for (int u = 0; u < UNROLL; ++u)
             {
                 const int c = c0 + u * BLOCK_T + tid;
-                pk[u] = (c < D8) ? gr_ld_cs_i4(f8 + c) : make_int4(0, 0, 0, 0);
+                pk[u] = (c < D8) ? GrTable<W_T>::load(f8, c) : GrTable<W_T>::zero();
             }
             #pragma unroll
             for (int u = 0; u < UNROLL; ++u)
@@ -754,7 +795,8 @@ void gr_dots_decode_kernel
                 if (c >= D8) break;
                 int4 wk;
                 if constexpr (!WEIGHTED) wk = w8[c];
-                const half2* fw = (const half2*) &pk[u];
+                const int4 fk = GrTable<W_T>::unpack(pk[u]);
+                const half2* fw = (const half2*) &fk;
                 float2 w0 = __half22float2(fw[0]), w1 = __half22float2(fw[1]);
                 float2 w2 = __half22float2(fw[2]), w3 = __half22float2(fw[3]);
                 float2 v0, v1, v2, v3;
@@ -835,6 +877,7 @@ void gr_dots_decode_kernel
             float sum = 0.0f;
             #pragma unroll
             for (int w = 0; w < NWARPS; ++w) sum += red[w][tid];
+            if constexpr (!std::is_same_v<W_T, half>) sum *= fn_scale[j * H + h];
             dots[((size_t) tid * (M + 1) + j) * H + h] = sum;
         }
     }
@@ -1083,7 +1126,7 @@ void gr_dots_decode_tiled_kernel
     }
 }
 
-template <int H, int UNROLL, int RB, bool HALF_OUT, bool FOLD_APPLY, typename Y_T>
+template <int H, int UNROLL, int RB, bool HALF_OUT, bool FOLD_APPLY, typename Y_T, typename W_T = half>
 __global__ __launch_bounds__(H * 32)
 void gr_finalize_decode_kernel
 (
@@ -1091,14 +1134,15 @@ void gr_finalize_decode_kernel
     const Y_T* __restrict__ y_prev,      // (R, D) or null (FOLD_APPLY)
     const float* __restrict__ post_prev, // (R, H) or null (FOLD_APPLY)
     const float* __restrict__ dots,      // (R, M + 1, H)
-    const half* __restrict__ upt,        // (H, D / 4, LR, 4)
+    const W_T* __restrict__ upt,         // (H, D / 4, LR, 4)
     const half* __restrict__ w,          // (H * D)
     float* __restrict__ post,            // (R, H) or null
     void* __restrict__ mixed,            // (R, D) half or float
     const int D,
     const int LR,
     const int R_arg,
-    const float rms_eps
+    const float rms_eps,
+    const float* __restrict__ up_scale   // (H, D) for uint8_t upt
 )
 {
     const int R = (RB == 1) ? 1 : R_arg;
@@ -1110,13 +1154,13 @@ void gr_finalize_decode_kernel
     const int lr2 = LR / 2;
 
     // Issue the first UNROLL streaming loads of upt BEFORE computing rmr_s / t_s in smem
-    const int4* u_base = (const int4*) (upt + (((size_t) h * D4 + c) * LR) * 4);
-    int4 pk[UNROLL];
+    const W_T* u_base = upt + (((size_t) h * D4 + c) * LR) * 4;
+    typename GrTable<W_T>::raw pk[UNROLL];
     #pragma unroll
     for (int u = 0; u < UNROLL; ++u)
     {
         const int k = u * 32 + lane;
-        pk[u] = (k < lr2) ? gr_ld_cs_i4(u_base + k) : make_int4(0, 0, 0, 0);
+        pk[u] = (k < lr2) ? GrTable<W_T>::load(u_base, k) : GrTable<W_T>::zero();
     }
 
     const int M = LR + (post ? H : 0);
@@ -1163,7 +1207,7 @@ void gr_finalize_decode_kernel
             for (int u = 0; u < UNROLL; ++u)
             {
                 const int k = k0 + u * 32 + lane;
-                pk[u] = (k < lr2) ? gr_ld_cs_i4(u_base + k) : make_int4(0, 0, 0, 0);
+                pk[u] = (k < lr2) ? GrTable<W_T>::load(u_base, k) : GrTable<W_T>::zero();
             }
         }
         #pragma unroll
@@ -1171,7 +1215,8 @@ void gr_finalize_decode_kernel
         {
             const int k = k0 + u * 32 + lane;
             if (k >= lr2) break;
-            const half2* u2 = (const half2*) &pk[u];
+            const int4 uk = GrTable<W_T>::unpack(pk[u]);
+            const half2* u2 = (const half2*) &uk;
             float2 a0 = __half22float2(u2[0]), a1 = __half22float2(u2[1]);
             float2 b0 = __half22float2(u2[2]), b1 = __half22float2(u2[3]);
             #pragma unroll
@@ -1195,6 +1240,9 @@ void gr_finalize_decode_kernel
     const half2* wq = (const half2*) (w + (size_t) h * D + 4 * c);
     float2 w0, w1;
     if (lane == 0) { w0 = __half22float2(wq[0]); w1 = __half22float2(wq[1]); }
+    float4 us = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    if constexpr (!std::is_same_v<W_T, half>)
+        if (lane == 0) us = ((const float4*) (up_scale + (size_t) h * D))[c];
 
     #pragma unroll
     for (int q = 0; q < RB; ++q)
@@ -1213,6 +1261,7 @@ void gr_finalize_decode_kernel
             gz += __shfl_down_sync(0xffffffffu, gz, off);
             gw += __shfl_down_sync(0xffffffffu, gw, off);
         }
+        if constexpr (!std::is_same_v<W_T, half>) { gx *= us.x; gy *= us.y; gz *= us.z; gw *= us.w; }
         if (lane == 0)
         {
             float4* s4 = (float4*) (streams + ((size_t) r * H + h) * D);
@@ -1416,16 +1465,17 @@ void gr_norm_decode_kernel
     }
 }
 
-template <int H, int NWARPS>
+template <int H, int NWARPS, typename W_T = half, int MAX_R = 8>
 __global__ __launch_bounds__(NWARPS * 32)
 void gr_dots_decode_mma_kernel
 (
     const half* __restrict__ normed_h,   // (R, H, D)
-    const half* __restrict__ fn,         // (M, H, D)
+    const W_T* __restrict__ fn,          // (M, H, D)
     float* __restrict__ dots,            // (R, M + 1, H)
     const int M,
     const int D,
-    const int R
+    const int R,
+    const float* __restrict__ fn_scale   // (M, H) for uint8_t fn
 )
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1442,8 +1492,8 @@ void gr_dots_decode_mma_kernel
     const int l8 = lane & 7;             // 0..7
 
     const int D8 = D >> 3;
-    const size_t fn_row_stride8 = (size_t) H * D8;
-    const int4* fn_base8 = (const int4*) (fn + ((size_t) j0 * H + h) * D);
+    const size_t fn_row_stride = (size_t) H * D8 * 8;
+    const W_T* fn_base = fn + ((size_t) j0 * H + h) * D;
     const half* nh_base = normed_h + (size_t) h * D;
     const size_t nh_row_stride = (size_t) H * D;
 
@@ -1457,59 +1507,67 @@ void gr_dots_decode_mma_kernel
     const int r1 = grp + 4;
     const bool valid0 = (j0 + r0) < M;
     const bool valid1 = (j0 + r1) < M;
-    const int4* f0_ptr = fn_base8 + (size_t) r0 * fn_row_stride8;
-    const int4* f1_ptr = fn_base8 + (size_t) r1 * fn_row_stride8;
+    const W_T* f0_ptr = fn_base + (size_t) r0 * fn_row_stride;
+    const W_T* f1_ptr = fn_base + (size_t) r1 * fn_row_stride;
 
     int d0 = warp * 64;
-    int4 v0, v1;
+    typename GrTable<W_T>::raw v0, v1;
     if (d0 < D)
     {
         const int col8 = (d0 >> 3) + l8;
-        v0 = valid0 ? gr_ld_cs_i4(f0_ptr + col8) : make_int4(0, 0, 0, 0);
-        v1 = valid1 ? gr_ld_cs_i4(f1_ptr + col8) : make_int4(0, 0, 0, 0);
+        v0 = valid0 ? GrTable<W_T>::load(f0_ptr, col8) : GrTable<W_T>::zero();
+        v1 = valid1 ? GrTable<W_T>::load(f1_ptr, col8) : GrTable<W_T>::zero();
     }
 
     for (; d0 < D; d0 += k_stride)
     {
-        ((int4*) sh_b[warp][r0])[l8] = v0;
-        ((int4*) sh_b[warp][r1])[l8] = v1;
+        ((int4*) sh_b[warp][r0])[l8] = GrTable<W_T>::unpack(v0);
+        ((int4*) sh_b[warp][r1])[l8] = GrTable<W_T>::unpack(v1);
         __syncwarp();
 
         const int d_next = d0 + k_stride;
         if (d_next < D)
         {
             const int col8 = (d_next >> 3) + l8;
-            v0 = valid0 ? gr_ld_cs_i4(f0_ptr + col8) : make_int4(0, 0, 0, 0);
-            v1 = valid1 ? gr_ld_cs_i4(f1_ptr + col8) : make_int4(0, 0, 0, 0);
+            v0 = valid0 ? GrTable<W_T>::load(f0_ptr, col8) : GrTable<W_T>::zero();
+            v1 = valid1 ? GrTable<W_T>::load(f1_ptr, col8) : GrTable<W_T>::zero();
         }
 
         const half* nh_row = (g < R) ? (nh_base + (size_t) g * nh_row_stride + d0) : nullptr;
+        const half* nh_row2 = (MAX_R > 8 && g + 8 < R) ? (nh_base + (size_t) (g + 8) * nh_row_stride + d0) : nullptr;
         const half* sb_row = sh_b[warp][g];
         #pragma unroll
         for (int ks = 0; ks < 4; ++ks)
         {
-            const uint32_t a0 = nh_row ? ((const uint32_t*) (nh_row + ks * 16))[t] : 0u;
-            const uint32_t a2 = nh_row ? ((const uint32_t*) (nh_row + ks * 16 + 8))[t] : 0u;
+            const uint32_t a0 = nh_row  ? ((const uint32_t*) (nh_row  + ks * 16))[t] : 0u;
+            const uint32_t a1 = nh_row2 ? ((const uint32_t*) (nh_row2 + ks * 16))[t] : 0u;
+            const uint32_t a2 = nh_row  ? ((const uint32_t*) (nh_row  + ks * 16 + 8))[t] : 0u;
+            const uint32_t a3 = nh_row2 ? ((const uint32_t*) (nh_row2 + ks * 16 + 8))[t] : 0u;
             const uint32_t b0 = ((const uint32_t*) (sb_row + ks * 16))[t];
             const uint32_t b1 = ((const uint32_t*) (sb_row + ks * 16 + 8))[t];
             asm volatile(
                 "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
             );
         }
         __syncwarp();
     }
 
     __syncthreads();
-    // Reuse sh_b as reduction buffer: [NWARPS][8 rows][8 cols] floats = 2048B for NWARPS=8
-    float (*sh_red)[8][8] = reinterpret_cast<float (*)[8][8]>(sh_b);
+    // Reuse sh_b as reduction buffer: [NWARPS][MAX_R rows][8 cols] floats (<= 4096B vs 9216B sh_b)
+    float (*sh_red)[MAX_R][8] = reinterpret_cast<float (*)[MAX_R][8]>(sh_b);
     sh_red[warp][g][2 * t]     = c0;
     sh_red[warp][g][2 * t + 1] = c1;
+    if constexpr (MAX_R > 8)
+    {
+        sh_red[warp][g + 8][2 * t]     = c2;
+        sh_red[warp][g + 8][2 * t + 1] = c3;
+    }
     __syncthreads();
 
-    if (tid < 64)
+    if (tid < MAX_R * 8)
     {
         const int r = tid >> 3;
         const int jo = tid & 7;
@@ -1519,24 +1577,26 @@ void gr_dots_decode_mma_kernel
             float sum = 0.0f;
             #pragma unroll
             for (int w = 0; w < NWARPS; ++w) sum += sh_red[w][r][jo];
+            if constexpr (!std::is_same_v<W_T, half>) sum *= fn_scale[j * H + h];
             dots[((size_t) r * (M + 1) + j) * H + h] = sum;
         }
     }
 #endif
 }
 
-template <int H, bool HALF_OUT>
+template <int H, bool HALF_OUT, typename W_T = half, int MAX_R = 8>
 __global__ __launch_bounds__(H * 64)
 void gr_finalize_decode_mma_kernel
 (
     const half* __restrict__ normed_h,   // (R, H, D)
     const float* __restrict__ dots,      // (R, M + 1, H)
-    const half* __restrict__ upt,        // (H, D / 4, LR, 4)
+    const W_T* __restrict__ upt,         // (H, D / 4, LR, 4)
     float* __restrict__ post,            // (R, H) or null
     void* __restrict__ mixed,            // (R, D) half or float
     const int D,
     const int LR,
-    const int R
+    const int R,
+    const float* __restrict__ up_scale   // (H, D) for uint8_t upt
 )
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1558,10 +1618,10 @@ void gr_finalize_decode_mma_kernel
 
     // Issue first two 256B cs loads of upt (k0 = 0, 32) before building t_sh so DRAM latency
     // overlaps with dots reduction + SiLU.
-    const int4* u_quad = (const int4*) (upt + (((size_t) h * D4 + c0 + q_sel) * LR) * 4);
+    const W_T* u_quad = upt + (((size_t) h * D4 + c0 + q_sel) * LR) * 4;
     const int lr2 = LR >> 1;
-    int4 u_pk0 = (kp < lr2) ? gr_ld_cs_i4(u_quad + kp) : make_int4(0, 0, 0, 0);
-    int4 u_pk1 = (16 + kp < lr2) ? gr_ld_cs_i4(u_quad + 16 + kp) : make_int4(0, 0, 0, 0);
+    typename GrTable<W_T>::raw u_pk0 = (kp < lr2) ? GrTable<W_T>::load(u_quad, kp) : GrTable<W_T>::zero();
+    typename GrTable<W_T>::raw u_pk1 = (16 + kp < lr2) ? GrTable<W_T>::load(u_quad, 16 + kp) : GrTable<W_T>::zero();
 
     // Pad t_sh row stride by +8 halves (+4 uint32 banks) so g = 0..7 reads hit 32 distinct banks.
     const int lr_stride = LR + 8;
@@ -1593,10 +1653,11 @@ void gr_finalize_decode_mma_kernel
     int buf = 0;
     for (int k0 = 0; k0 < LR; k0 += 32, buf ^= 1)
     {
-        const uint32_t p0 = __byte_perm(u_pk0.x, u_pk0.z, 0x5410u);
-        const uint32_t p1 = __byte_perm(u_pk0.x, u_pk0.z, 0x7632u);
-        const uint32_t p2 = __byte_perm(u_pk0.y, u_pk0.w, 0x5410u);
-        const uint32_t p3 = __byte_perm(u_pk0.y, u_pk0.w, 0x7632u);
+        const int4 uk = GrTable<W_T>::unpack(u_pk0);
+        const uint32_t p0 = __byte_perm(uk.x, uk.z, 0x5410u);
+        const uint32_t p1 = __byte_perm(uk.x, uk.z, 0x7632u);
+        const uint32_t p2 = __byte_perm(uk.y, uk.w, 0x5410u);
+        const uint32_t p3 = __byte_perm(uk.y, uk.w, 0x7632u);
         const int col_base = q_sel * 4;
         sh_u[buf][warp][col_base + 0][kp] = p0;
         sh_u[buf][warp][col_base + 1][kp] = p1;
@@ -1604,51 +1665,72 @@ void gr_finalize_decode_mma_kernel
         sh_u[buf][warp][col_base + 3][kp] = p3;
         __syncwarp();
 
-        int4 u_pk2 = make_int4(0, 0, 0, 0);
+        typename GrTable<W_T>::raw u_pk2 = GrTable<W_T>::zero();
         const int k_pf = k0 + 64;
         if (k_pf < LR)
         {
             const int kp_g = (k_pf >> 1) + kp;
-            if (kp_g < lr2) u_pk2 = gr_ld_cs_i4(u_quad + kp_g);
+            if (kp_g < lr2) u_pk2 = GrTable<W_T>::load(u_quad, kp_g);
         }
 
-        const half* ts_row = (g < R) ? (t_sh + (size_t) g * lr_stride + k0) : nullptr;
+        const half* ts_row  = (g < R) ? (t_sh + (size_t) g * lr_stride + k0) : nullptr;
+        const half* ts_row2 = (MAX_R > 8 && g + 8 < R) ? (t_sh + (size_t) (g + 8) * lr_stride + k0) : nullptr;
         {
-            const uint32_t a0 = ts_row ? ((const uint32_t*) ts_row)[t] : 0u;
-            const uint32_t a2 = ts_row ? ((const uint32_t*) (ts_row + 8))[t] : 0u;
+            const uint32_t a0 = ts_row  ? ((const uint32_t*) ts_row)[t] : 0u;
+            const uint32_t a1 = ts_row2 ? ((const uint32_t*) ts_row2)[t] : 0u;
+            const uint32_t a2 = ts_row  ? ((const uint32_t*) (ts_row + 8))[t] : 0u;
+            const uint32_t a3 = ts_row2 ? ((const uint32_t*) (ts_row2 + 8))[t] : 0u;
             const uint32_t b0 = sh_u[buf][warp][g][t];
             const uint32_t b1 = sh_u[buf][warp][g][4 + t];
             asm volatile(
                 "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
                 : "+f"(c_0), "+f"(c_1), "+f"(c_2), "+f"(c_3)
-                : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
             );
         }
         if (k0 + 16 < LR)
         {
-            const uint32_t a0 = ts_row ? ((const uint32_t*) (ts_row + 16))[t] : 0u;
-            const uint32_t a2 = ts_row ? ((const uint32_t*) (ts_row + 24))[t] : 0u;
+            const uint32_t a0 = ts_row  ? ((const uint32_t*) (ts_row + 16))[t] : 0u;
+            const uint32_t a1 = ts_row2 ? ((const uint32_t*) (ts_row2 + 16))[t] : 0u;
+            const uint32_t a2 = ts_row  ? ((const uint32_t*) (ts_row + 24))[t] : 0u;
+            const uint32_t a3 = ts_row2 ? ((const uint32_t*) (ts_row2 + 24))[t] : 0u;
             const uint32_t b0 = sh_u[buf][warp][g][8 + t];
             const uint32_t b1 = sh_u[buf][warp][g][12 + t];
             asm volatile(
                 "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
                 : "+f"(c_0), "+f"(c_1), "+f"(c_2), "+f"(c_3)
-                : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
             );
         }
         u_pk0 = u_pk1;
         u_pk1 = u_pk2;
     }
 
-    __shared__ float sh_o[H][8][16];
+    __shared__ float sh_o[H][MAX_R][16];
+    if constexpr (!std::is_same_v<W_T, half>)
+    {
+        const float2 us = ((const float2*) (up_scale + (size_t) h * D + c0 * 4))[t];
+        c_0 *= us.x; c_1 *= us.y;
+        if constexpr (MAX_R > 8) { c_2 *= us.x; c_3 *= us.y; }
+    }
     if (g < R)
     {
         const half2 nh2 = ((const half2*) (normed_h + ((size_t) g * H + h) * D + c0 * 4))[t];
         const float2 nh = __half22float2(nh2);
         sh_o[h][g][tile * 8 + 2 * t]     = sigmoidf_(c_0) * nh.x;
         sh_o[h][g][tile * 8 + 2 * t + 1] = sigmoidf_(c_1) * nh.y;
+    }
+    if constexpr (MAX_R > 8)
+    {
+        if (g + 8 < R)
+        {
+            const half2 nh2 = ((const half2*) (normed_h + ((size_t) (g + 8) * H + h) * D + c0 * 4))[t];
+            const float2 nh = __half22float2(nh2);
+            sh_o[h][g + 8][tile * 8 + 2 * t]     = sigmoidf_(c_2) * nh.x;
+            sh_o[h][g + 8][tile * 8 + 2 * t + 1] = sigmoidf_(c_3) * nh.y;
+        }
     }
     __syncthreads();
 
@@ -2335,15 +2417,29 @@ void gr_mix
     c10::optional<at::Tensor> post,      // (R, H) float out, or none (final-mixer form)
     at::Tensor mixed,                    // (R, D) half or float out
     const c10::optional<at::Tensor>& y_prev,     // (R, D) float or half: deferred hc_apply y, or none
-    const c10::optional<at::Tensor>& post_prev   // (R, H) float: deferred hc_apply post, or none
+    const c10::optional<at::Tensor>& post_prev,  // (R, H) float: deferred hc_apply post, or none
+    const c10::optional<at::Tensor>& fn_scale,   // (M, H) float with int8 tables: fn and upt are uint8 (q + 128)
+    const c10::optional<at::Tensor>& up_scale    // (H, D) float
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(streams.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(streams, kFloat);
-    TORCH_CHECK_DTYPE(fn, kHalf);
-    TORCH_CHECK_DTYPE(upt, kHalf);
+    const bool int8_tables = fn.dtype() == at::kByte;
+    if (int8_tables)
+    {
+        TORCH_CHECK_DTYPE(upt, kByte);
+        TORCH_CHECK(fn_scale && up_scale, "gr_mix: int8 tables need their scales");
+        TORCH_CHECK_DTYPE(fn_scale.value(), kFloat);
+        TORCH_CHECK_DTYPE(up_scale.value(), kFloat);
+        TORCH_CHECK(fn_scale->is_contiguous() && up_scale->is_contiguous(), "gr_mix: contiguous scales required");
+    }
+    else
+    {
+        TORCH_CHECK_DTYPE(fn, kHalf);
+        TORCH_CHECK_DTYPE(upt, kHalf);
+    }
     TORCH_CHECK_DTYPE(w, kHalf);
     TORCH_CHECK_DTYPE(dots, kFloat);
     TORCH_CHECK(streams.is_contiguous() && fn.is_contiguous() && upt.is_contiguous() &&
@@ -2359,6 +2455,7 @@ void gr_mix
     TORCH_CHECK(D % 8 == 0, "gr_mix: dims");
     TORCH_CHECK(M == LR + (post ? H : 0), "gr_mix: fn rows must be LR (+ H with post)");
     TORCH_CHECK(fn.size(1) == H * D && w.numel() == H * D, "gr_mix: dims");
+    TORCH_CHECK(!int8_tables || (fn_scale->numel() == (int64_t) M * H && up_scale->numel() == (int64_t) H * D), "gr_mix: scale shape");
     TORCH_CHECK(dots.size(0) == R && dots.size(1) == M + 1 && dots.size(2) == H, "gr_mix: dots shape");
     TORCH_CHECK(y_prev.has_value() == post_prev.has_value(), "gr_mix: y_prev and post_prev must be passed together");
     TORCH_CHECK(!(wstreams && y_prev), "gr_mix: wstreams cannot be combined with folded y_prev");
@@ -2390,7 +2487,22 @@ void gr_mix
     const half* w_p = (const half*) w.data_ptr();
 
     const size_t smem_dec = (size_t) (R * LR + R * 4) * sizeof(float);
+    // Two rows and up take the tensor-core pair with int8 tables (up to 16 rows in one m16n8k16 pass)
+    const bool mma_fits = (D % 64 == 0) && (LR % 16 == 0) && (size_t) R * (LR + 8) * sizeof(half) <= 32 * 1024;
+#if defined(USE_ROCM)
+    const bool cc_ampere = false;
+    const bool mma_wide = false;
+    TORCH_CHECK(!int8_tables, "gr_mix: int8 tables are CUDA only");
+#else
+    const bool cc_ampere = at::cuda::getDeviceProperties(streams.device().index())->major >= 8;
+    const bool mma_wide = int8_tables && R > GR_DECODE_MAX_R && R <= 16 && LR > 0 && (LR % 2 == 0) && mma_fits && cc_ampere;
+    const bool fast = (R <= GR_DECODE_MAX_R && LR > 0 && (LR % 2 == 0) && smem_dec <= 48 * 1024) || mma_wide;
+    TORCH_CHECK(!int8_tables || (fast && (R == 1 || (mma_fits && cc_ampere))),
+                "gr_mix: unsupported shape or GPU architecture for int8 tables (requires sm_80+ for R > 1)");
+#endif
+#if defined(USE_ROCM)
     const bool fast = R <= GR_DECODE_MAX_R && LR > 0 && (LR % 2 == 0) && smem_dec <= 48 * 1024;
+#endif
     const bool fold_fast = fast && yp_p != nullptr;
     if (yp_p != nullptr && !fold_fast)
     {
@@ -2403,8 +2515,10 @@ void gr_mix
     if (fast)
     {
         float* s_p = (float*) streams.data_ptr();
-        const half* fn_p = (const half*) fn.data_ptr();
-        const half* up_p = (const half*) upt.data_ptr();
+        const half* fn_p = int8_tables ? nullptr : (const half*) fn.data_ptr();
+        const half* up_p = int8_tables ? nullptr : (const half*) upt.data_ptr();
+        const float* fs_p = int8_tables ? (const float*) fn_scale->data_ptr() : nullptr;
+        const float* us_p = int8_tables ? (const float*) up_scale->data_ptr() : nullptr;
         float* dots_p = (float*) dots.data_ptr();
         float* post_p = post ? (float*) post.value().data_ptr() : nullptr;
         void* mix_p = mixed.data_ptr();
@@ -2412,7 +2526,7 @@ void gr_mix
 
 #if !defined(USE_ROCM)
         const size_t smem_mma = (size_t) R * (LR + 8) * sizeof(half);
-        if (R >= gr_decode_mma_min_r(streams.device().index()) && (D % 64 == 0) && (LR % 16 == 0) && smem_mma <= 32 * 1024)
+        if (R >= (int8_tables ? 2 : gr_decode_mma_min_r(streams.device().index())) && mma_fits)
         {
             half* norm_p = gr_get_norm_buf(streams.device().index(), (size_t) R * 4 * D);
             dim3 grid_n(4, R);
@@ -2438,18 +2552,30 @@ void gr_mix
             cuda_check(cudaPeekAtLastError());
 
             const int grid_dm = ((M + 7) / 8) * 4;
-            gr_dots_decode_mma_kernel<4, 8><<<grid_dm, 256, 0, stream>>>
-                (norm_p, fn_p, dots_p, M, D, R);
-            cuda_check(cudaPeekAtLastError());
-
             const int grid_fm = D / 16;
-            if (hout)
-                gr_finalize_decode_mma_kernel<4, true><<<grid_fm, 256, smem_mma, stream>>>
-                    (norm_p, dots_p, up_p, post_p, mix_p, D, LR, R);
-            else
-                gr_finalize_decode_mma_kernel<4, false><<<grid_fm, 256, smem_mma, stream>>>
-                    (norm_p, dots_p, up_p, post_p, mix_p, D, LR, R);
-            cuda_check(cudaPeekAtLastError());
+            auto launch_mma = [&](auto w_tag, auto maxr_tag)
+            {
+                using W_T = decltype(w_tag);
+                constexpr int MAX_R = decltype(maxr_tag)::value;
+                const W_T* fw_p = (const W_T*) fn.data_ptr();
+                const W_T* uw_p = (const W_T*) upt.data_ptr();
+                gr_dots_decode_mma_kernel<4, 8, W_T, MAX_R><<<grid_dm, 256, 0, stream>>>
+                    (norm_p, fw_p, dots_p, M, D, R, fs_p);
+                cuda_check(cudaPeekAtLastError());
+                if (hout)
+                    gr_finalize_decode_mma_kernel<4, true, W_T, MAX_R><<<grid_fm, 256, smem_mma, stream>>>
+                        (norm_p, dots_p, uw_p, post_p, mix_p, D, LR, R, us_p);
+                else
+                    gr_finalize_decode_mma_kernel<4, false, W_T, MAX_R><<<grid_fm, 256, smem_mma, stream>>>
+                        (norm_p, dots_p, uw_p, post_p, mix_p, D, LR, R, us_p);
+                cuda_check(cudaPeekAtLastError());
+            };
+            if (int8_tables)
+            {
+                if (R <= 8) launch_mma(uint8_t {}, std::integral_constant<int, 8> {});
+                else        launch_mma(uint8_t {}, std::integral_constant<int, 16> {});
+            }
+            else launch_mma(half {}, std::integral_constant<int, 8> {});
             return;
         }
 #endif
@@ -2458,46 +2584,63 @@ void gr_mix
         const int grid_a_tiled = ((M + GR_DECODE_TILED_JB - 1) / GR_DECODE_TILED_JB) * 4 + 4;
         const int grid_c = D / 4;
 
+        auto launch_1 = [&](auto w_tag, auto y_tag, auto fold_tag)
+        {
+            using W_T = decltype(w_tag);
+            using Y_T = decltype(y_tag);
+            constexpr bool FOLD = decltype(fold_tag)::value;
+            const W_T* fw_p = (const W_T*) fn.data_ptr();
+            const W_T* uw_p = (const W_T*) upt.data_ptr();
+            const Y_T* y_p = (const Y_T*) yp_p;
+            if (!FOLD && ws_p)
+                gr_dots_decode_kernel<4, GR_DECODE_THREADS_A, GR_DECODE_UNROLL, 1, !FOLD, FOLD, Y_T, W_T><<<grid_a, GR_DECODE_THREADS_A, 0, stream>>>
+                    (s_p, ws_p, fw_p, w_p, y_p, pp_p, dots_p, M, D, R, fs_p);
+            else
+                gr_dots_decode_kernel<4, GR_DECODE_THREADS_A, GR_DECODE_UNROLL, 1, false, FOLD, Y_T, W_T><<<grid_a, GR_DECODE_THREADS_A, 0, stream>>>
+                    (s_p, nullptr, fw_p, w_p, y_p, pp_p, dots_p, M, D, R, fs_p);
+            cuda_check(cudaPeekAtLastError());
+            if (hout)
+                gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, 1, true, FOLD, Y_T, W_T><<<grid_c, 128, smem_dec, stream>>>
+                    (s_p, y_p, pp_p, dots_p, uw_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps, us_p);
+            else
+                gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, 1, false, FOLD, Y_T, W_T><<<grid_c, 128, smem_dec, stream>>>
+                    (s_p, y_p, pp_p, dots_p, uw_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps, us_p);
+            cuda_check(cudaPeekAtLastError());
+        };
+        if (R == 1)
+        {
+            auto launch_w = [&](auto w_tag)
+            {
+                if (!fold_fast)   launch_1(w_tag, float {}, std::false_type {});
+                else if (yp_half) launch_1(w_tag, half {}, std::true_type {});
+                else              launch_1(w_tag, float {}, std::true_type {});
+            };
+#if !defined(USE_ROCM)
+            if (int8_tables) launch_w(uint8_t {});
+            else
+#endif
+            launch_w(half {});
+            return;
+        }
+
         if (fold_fast)
         {
-            #define LAUNCH_FOLD_1(Y_T) \
-                gr_dots_decode_kernel<4, GR_DECODE_THREADS_A, GR_DECODE_UNROLL, 1, false, true, Y_T><<<grid_a, GR_DECODE_THREADS_A, 0, stream>>> \
-                    (s_p, nullptr, fn_p, w_p, (const Y_T*) yp_p, pp_p, dots_p, M, D, R); \
-                cuda_check(cudaPeekAtLastError()); \
-                if (hout) gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, 1, true, true, Y_T><<<grid_c, 128, smem_dec, stream>>> \
-                    (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps); \
-                else      gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, 1, false, true, Y_T><<<grid_c, 128, smem_dec, stream>>> \
-                    (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps);
-
             #define LAUNCH_FOLD_TILED(RB_, Y_T) \
                 gr_dots_decode_tiled_kernel<4, GR_DECODE_TILED_THREADS_A, GR_DECODE_TILED_JB, RB_, false, true, Y_T><<<grid_a_tiled, GR_DECODE_TILED_THREADS_A, 0, stream>>> \
                     (s_p, nullptr, fn_p, w_p, (const Y_T*) yp_p, pp_p, dots_p, M, D, R); \
                 cuda_check(cudaPeekAtLastError()); \
                 if (hout) gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, RB_, true, true, Y_T><<<grid_c, 128, smem_dec, stream>>> \
-                    (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps); \
+                    (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps, nullptr); \
                 else      gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, RB_, false, true, Y_T><<<grid_c, 128, smem_dec, stream>>> \
-                    (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps);
+                    (s_p, (const Y_T*) yp_p, pp_p, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps, nullptr);
 
-            if (R == 1)      { if (yp_half) { LAUNCH_FOLD_1(half) }          else { LAUNCH_FOLD_1(float) } }
-            else if (R == 2) { if (yp_half) { LAUNCH_FOLD_TILED(2, half) }   else { LAUNCH_FOLD_TILED(2, float) } }
+            if (R == 2)      { if (yp_half) { LAUNCH_FOLD_TILED(2, half) }   else { LAUNCH_FOLD_TILED(2, float) } }
             else if (R <= 4) { if (yp_half) { LAUNCH_FOLD_TILED(4, half) }   else { LAUNCH_FOLD_TILED(4, float) } }
             else             { if (yp_half) { LAUNCH_FOLD_TILED(8, half) }   else { LAUNCH_FOLD_TILED(8, float) } }
-            #undef LAUNCH_FOLD_1
             #undef LAUNCH_FOLD_TILED
         }
         else
         {
-            #define LAUNCH_DEC_1() \
-                if (ws_p) gr_dots_decode_kernel<4, GR_DECODE_THREADS_A, GR_DECODE_UNROLL, 1, true, false, float><<<grid_a, GR_DECODE_THREADS_A, 0, stream>>> \
-                    (s_p, ws_p, fn_p, w_p, nullptr, nullptr, dots_p, M, D, R); \
-                else      gr_dots_decode_kernel<4, GR_DECODE_THREADS_A, GR_DECODE_UNROLL, 1, false, false, float><<<grid_a, GR_DECODE_THREADS_A, 0, stream>>> \
-                    (s_p, nullptr, fn_p, w_p, nullptr, nullptr, dots_p, M, D, R); \
-                cuda_check(cudaPeekAtLastError()); \
-                if (hout) gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, 1, true, false, float><<<grid_c, 128, smem_dec, stream>>> \
-                    (s_p, nullptr, nullptr, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps); \
-                else      gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, 1, false, false, float><<<grid_c, 128, smem_dec, stream>>> \
-                    (s_p, nullptr, nullptr, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps);
-
             #define LAUNCH_DEC_TILED(RB_) \
                 if (ws_p) gr_dots_decode_tiled_kernel<4, GR_DECODE_TILED_THREADS_A, GR_DECODE_TILED_JB, RB_, true, false, float><<<grid_a_tiled, GR_DECODE_TILED_THREADS_A, 0, stream>>> \
                     (s_p, ws_p, fn_p, w_p, nullptr, nullptr, dots_p, M, D, R); \
@@ -2505,15 +2648,13 @@ void gr_mix
                     (s_p, nullptr, fn_p, w_p, nullptr, nullptr, dots_p, M, D, R); \
                 cuda_check(cudaPeekAtLastError()); \
                 if (hout) gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, RB_, true, false, float><<<grid_c, 128, smem_dec, stream>>> \
-                    (s_p, nullptr, nullptr, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps); \
+                    (s_p, nullptr, nullptr, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps, nullptr); \
                 else      gr_finalize_decode_kernel<4, GR_DECODE_UNROLL, RB_, false, false, float><<<grid_c, 128, smem_dec, stream>>> \
-                    (s_p, nullptr, nullptr, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps);
+                    (s_p, nullptr, nullptr, dots_p, up_p, w_p, post_p, mix_p, D, LR, R, (float) rms_eps, nullptr);
 
-            if (R == 1)      { LAUNCH_DEC_1() }
-            else if (R == 2) { LAUNCH_DEC_TILED(2) }
+            if (R == 2)      { LAUNCH_DEC_TILED(2) }
             else if (R <= 4) { LAUNCH_DEC_TILED(4) }
             else             { LAUNCH_DEC_TILED(8) }
-            #undef LAUNCH_DEC_1
             #undef LAUNCH_DEC_TILED
         }
         cuda_check(cudaPeekAtLastError());
@@ -2887,6 +3028,102 @@ void gr_mix_gate_upx(
     cuda_check(cudaPeekAtLastError());
 }
 
+__global__ __launch_bounds__(256)
+void gr_dequant_proj_kernel
+(
+    const uint8_t* __restrict__ proj,    // (M, H, D)
+    const float* __restrict__ proj_s,    // (M, H)
+    half* __restrict__ proj_h,           // (Mpad, H, D)
+    const int M,
+    const int H,
+    const int D8
+)
+{
+    const int mh = blockIdx.x;
+    const int m = mh / H;
+    int4* out = (int4*) (proj_h + (size_t) mh * (D8 * 8));
+    if (m >= M)
+    {
+        for (int c = threadIdx.x; c < D8; c += 256)
+            out[c] = make_int4(0, 0, 0, 0);
+        return;
+    }
+    const float s = proj_s[mh];
+    const uint8_t* src = proj + (size_t) mh * (D8 * 8);
+    for (int c = threadIdx.x; c < D8; c += 256)
+    {
+        uint2 raw = ((const uint2*) src)[c];
+        int4 unp = GrTable<uint8_t>::unpack(raw);
+        const half2* h2 = (const half2*) &unp;
+        int4 res;
+        half2* o2 = (half2*) &res;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            float2 f = __half22float2(h2[i]);
+            o2[i] = __float22half2_rn(make_float2(f.x * s, f.y * s));
+        }
+        out[c] = res;
+    }
+}
+
+__global__ __launch_bounds__(128)
+void gr_dequant_upx_kernel
+(
+    const uint8_t* __restrict__ upx,     // (H, D/4, rank, 4)
+    const float* __restrict__ up_s,      // (H, D)
+    half* __restrict__ upx_h,            // (H, D/4, rank, 4)
+    const int lr2
+)
+{
+    const int hq = blockIdx.x;
+    const float4 sc = ((const float4*) up_s)[hq];
+    const uint8_t* src = upx + (size_t) hq * (lr2 * 8);
+    int4* out = (int4*) (upx_h + (size_t) hq * (lr2 * 8));
+    for (int k = threadIdx.x; k < lr2; k += 128)
+    {
+        uint2 raw = ((const uint2*) src)[k];
+        int4 unp = GrTable<uint8_t>::unpack(raw);
+        const half2* h2 = (const half2*) &unp;
+        float2 a0 = __half22float2(h2[0]), a1 = __half22float2(h2[1]);
+        float2 b0 = __half22float2(h2[2]), b1 = __half22float2(h2[3]);
+        int4 res;
+        half2* o2 = (half2*) &res;
+        o2[0] = __float22half2_rn(make_float2(a0.x * sc.x, a0.y * sc.y));
+        o2[1] = __float22half2_rn(make_float2(a1.x * sc.z, a1.y * sc.w));
+        o2[2] = __float22half2_rn(make_float2(b0.x * sc.x, b0.y * sc.y));
+        o2[3] = __float22half2_rn(make_float2(b1.x * sc.z, b1.y * sc.w));
+        out[k] = res;
+    }
+}
+
+void gr_dequant_tables
+(
+    const at::Tensor& proj,
+    const at::Tensor& proj_s,
+    const at::Tensor& upx,
+    const at::Tensor& up_s,
+    at::Tensor proj_h,
+    at::Tensor upx_h
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(proj.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int M = (int) proj.size(0);
+    const int H = (int) proj_s.size(1);
+    const int D = (int) up_s.size(1);
+    const int Mpad = (int) proj_h.size(0);
+    const int LR = (int) upx.size(2);
+    TORCH_CHECK(D % 8 == 0 && LR % 2 == 0, "gr_dequant_tables: D%8==0 and rank%2==0 required");
+    gr_dequant_proj_kernel<<<Mpad * H, 256, 0, stream>>>(
+        (const uint8_t*) proj.data_ptr(), (const float*) proj_s.data_ptr(),
+        (half*) proj_h.data_ptr(), M, H, D >> 3);
+    gr_dequant_upx_kernel<<<H * (D >> 2), 128, 0, stream>>>(
+        (const uint8_t*) upx.data_ptr(), (const float*) up_s.data_ptr(),
+        (half*) upx_h.data_ptr(), LR >> 1);
+    cuda_check(cudaPeekAtLastError());
+}
+
 #else
 
 void gr_mix_norm_apply(at::Tensor, const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&, const at::Tensor&, at::Tensor, double) {
@@ -2897,6 +3134,9 @@ void gr_mix_silu_post(const at::Tensor&, at::Tensor, c10::optional<at::Tensor>, 
 }
 void gr_mix_gate_upx(const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor) {
     TORCH_CHECK(false, "gr_mix_gate_upx is CUDA-only");
+}
+void gr_dequant_tables(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor, at::Tensor) {
+    TORCH_CHECK(false, "gr_dequant_tables is CUDA-only");
 }
 
 #endif

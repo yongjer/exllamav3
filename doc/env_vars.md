@@ -864,6 +864,14 @@ recurrent decode kernels (Qwen3.5, Qwen3.8, GLM-5.3) reduce their per-slice part
 products in a fixed order unconditionally (no switch, no cost), so greedy decode on those
 models is reproducible as well.
 
+### `EXL3_GR_INT8` (default: `0`)
+
+Keep the low-rank projections of gated-residual hyper-connections (Qwen4, Qwen3.8 class models) as int8 instead of
+fp16. Decode reads all of them on every step, so this halves both their VRAM and their share of the step;
+prefill rebuilds fp16 tables per chunk. CUDA on Ampere and later, outside conversion. Qwen4-35B-A3B on an
+RTX 4060 Ti: 671 to 336 MB, the mix kernels run 1.7-1.8x as fast, a plain decode step takes 14.0 instead of
+15.1 ms, and wikitext perplexity goes from 6.873 to 6.879 at 4.17 bpw.
+
 ### `EXL3_MOE_PINNED_ARENA` (default: `0`)
 
 Default for `Config.infer_params.moe_cpu_pinned_arena` (`-mcpa` / `--moe_cpu_pinned_arena` in

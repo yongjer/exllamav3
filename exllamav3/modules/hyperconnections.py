@@ -23,6 +23,10 @@ _gr_mix_tiled_enable = os.environ.get("EXL3_GR_MIX_TILED", "1") != "0"
 # 0 forces the deterministic int8 gr_mix_tiled path even on single GPU
 _gr_mix_fast_enable = os.environ.get("EXL3_GR_MIX_FAST", "1") != "0"
 
+# Keep the low-rank projections of GatedResidual sites as int8 instead of fp16: half the VRAM, and half the bytes a decode
+# step reads for them
+_gr_int8_enable = os.environ.get("EXL3_GR_INT8", "0") != "0"
+
 # Row slab size for bounding GatedResidual tiled/cuBLAS prefill scratch on long chunks; 0 disables
 _gr_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 
@@ -519,6 +523,8 @@ class GatedResidual(Module):
     """
 
     FUSED_MAX_R = 8             # the fused decode pair; beyond this the tiled/Triton prefill path is cheaper
+    INT8_MMA_MAX_R = 16         # int8 MMA decode kernels cover up to 16 rows in one m16n8k16 pass
+    INT8_FUSED_MAX_R = 64       # int8 tables: slabs of INT8_MMA_MAX_R rows up to here, where rebuilding fp16 costs more
     DECODE_FOLD_MAX_R = 8       # decode row counts where folding hc_apply into gr_mix beats the separate launch
 
     def __init__(
@@ -547,6 +553,8 @@ class GatedResidual(Module):
         self.proj_h = None          # cat(down, inject) half, zero-padded to a multiple of 64
                                     # rows for the tiled path (other paths use [:proj_m])
         self.proj_m = 0             # rows of proj_h in use: rank (+ hc_mult in the site form)
+        self.proj_pad = 0           # rows of proj_h
+        self.int8_tables = None     # EXL3_GR_INT8: (proj, proj scale, upx, up scale) in place of proj_h and upx_h
         self.rank = 0
         self.tiled = False          # prefill mixes take the tiled deterministic kernel
         self.next_site = None       # GatedResidual whose mix follows this site's apply_ (link_sites)
@@ -606,6 +614,7 @@ class GatedResidual(Module):
         M = self.rank + (0 if inject is None else inject.shape[0])
         Mpad = -(-M // 64) * 64
         self.proj_m = M
+        self.proj_pad = Mpad
         self.proj_h = torch.zeros((Mpad, H * Dh), dtype = torch.half, device = dev)
         self.proj_h[: self.rank].copy_(down)
         if inject is None:
@@ -633,12 +642,43 @@ class GatedResidual(Module):
             # Every inference consumer reads proj_h directly or the repacked up (the tiled path
             # derives its int8 tables per call, _tiled_tables): release the checkpoint-layout up
             self.up_h = None
+            if _gr_int8_enable and ext.HAS_GR_MIX_CUDA:
+                self._quantize_tables()
+
+    def _quantize_tables(self):
+        """Replace the fp16 tables with symmetric int8 (stored as q + 128): one scale per proj row and stream, and one
+        per up output column, so that the kernels apply them to finished dot products"""
+        def quantize(x, dim):
+            scale = x.float().abs().amax(dim, keepdim = True).clamp_min(1e-20) / 127.0
+            return ((x.float() / scale).round_() + 128.0).to(torch.uint8), scale
+        H, Dh = self.hc_mult, self.hidden_size
+        proj, proj_s = quantize(self.proj_h[: self.proj_m].view(self.proj_m, H, Dh), 2)
+        upx, up_s = quantize(self.upx_h, 2)                         # (H, D/4, rank, 4) -> scale (H, D/4, 1, 4)
+        self.int8_tables = (proj.view(self.proj_m, H * Dh), proj_s.view(self.proj_m, H).contiguous(),
+                            upx.contiguous(), up_s.view(H, Dh).contiguous())
+        self.proj_h = self.down_h = self.inject_h = self.upx_h = None
+
+    def _fp16_tables(self):
+        """(proj_h, upx_h) for the prefill paths, rebuilt per call when only the int8 tables are resident"""
+        if self.int8_tables is None:
+            return self.proj_h, self.upx_h
+        proj, proj_s, upx, up_s = self.int8_tables
+        H, Dh, M = self.hc_mult, self.hidden_size, self.proj_m
+        if ext.HAS_GR_MIX_CUDA and proj.is_cuda and Dh % 8 == 0 and self.rank % 2 == 0:
+            proj_h = torch.empty((self.proj_pad, H * Dh), dtype = torch.half, device = proj.device)
+            upx_h = torch.empty_like(upx, dtype = torch.half)
+            ext.gr_dequant_tables(proj, proj_s, upx, up_s, proj_h, upx_h)
+            return proj_h, upx_h
+        proj_h = torch.zeros((self.proj_pad, H * Dh), dtype = torch.half, device = proj.device)
+        proj_h[:M].view(M, H, Dh).copy_((proj.view(M, H, Dh).float() - 128.0) * proj_s.view(M, H, 1))
+        upx_h = ((upx.float() - 128.0) * up_s.view(H, Dh // 4, 1, 4)).half()
+        return proj_h, upx_h
 
     @override
     def unload(self):
         super().unload()
         self.norm_w_raw = self.norm_w = self.w_h = None
-        self.down_h = self.up_h = self.upx_h = self.inject_h = self.proj_h = None
+        self.down_h = self.up_h = self.upx_h = self.inject_h = self.proj_h = self.int8_tables = None
         self._ws_cache = self._xw_cache = None
 
     @override
@@ -726,13 +766,14 @@ class GatedResidual(Module):
         the resident fp16 tables: det_quant_weight / det_quant_upx are deterministic per-row splits,
         so the bytes match a stored copy."""
         H, Dh = self.hc_mult, self.hidden_size
-        Mpad = self.proj_h.shape[0]
+        Mpad = self.proj_pad
+        proj_h, upx_h = self._fp16_tables()
         proj_i8 = ws((2, Mpad, H * Dh), torch.int8)
         proj_sb = ws((Mpad,), torch.float)
-        ext.det_quant_weight(self.proj_h, proj_i8, proj_sb)
+        ext.det_quant_weight(proj_h, proj_i8, proj_sb)
         up_i8 = ws((2, H * Dh, self.rank), torch.int8)
         up_sb = ws((H * Dh,), torch.float)
-        ext.det_quant_upx(self.upx_h, up_i8, up_sb)
+        ext.det_quant_upx(upx_h, up_i8, up_sb)
         return proj_i8, proj_sb, up_i8, up_sb
 
     def _use_fast_mix(self, params: dict | None) -> bool:
@@ -755,6 +796,33 @@ class GatedResidual(Module):
         xw = self._weighted_copy(s3, params)
 
         pend = params.get("hc_pending") if params is not None else None
+        if self.int8_tables is not None and self.FUSED_MAX_R < R <= self.INT8_FUSED_MAX_R and self._use_fast_mix(params):
+            # Long drafts and short prompt tails: the prefill kernels would need fp16 tables rebuilt for this call
+            y_prev = post_prev = None
+            if pend is not None:
+                if (
+                    pend[3] is None and pend[0].data_ptr() == s3.data_ptr()
+                    and pend[0].device == dev and pend[0].shape == streams.shape
+                ):
+                    y_prev, post_prev = pend[1], pend[2]
+                    params.pop("hc_pending", None)
+                else:
+                    if pend[0].data_ptr() != s3.data_ptr():
+                        _warn_hc_pending_mismatch(pend, streams)
+                    hc_flush(params)
+            proj, proj_s, upx, up_s = self.int8_tables
+            slab = self.INT8_MMA_MAX_R if (Dh % 64 == 0 and self.rank % 16 == 0 and self.INT8_MMA_MAX_R * (self.rank + 8) * 2 <= 32 * 1024) else self.FUSED_MAX_R
+            dots = torch.empty((min(R, slab), self.proj_m + 1, H), dtype = torch.float, device = dev)
+            post = torch.empty((R, H), dtype = torch.float, device = dev) if self.use_combine else None
+            mixed = torch.empty((R, Dh), dtype = torch.half, device = dev)
+            for a in range(0, R, slab):
+                b = min(a + slab, R)
+                ext.gr_mix(s3[a:b], None, proj, upx, self.w_h, self.rms_eps, dots[: b - a],
+                           post[a:b] if post is not None else None, mixed[a:b],
+                           y_prev[a:b] if y_prev is not None else None,
+                           post_prev[a:b] if post_prev is not None else None, proj_s, up_s)
+            return post, mixed
+
         if R > self.FUSED_MAX_R and self._use_fast_mix(params):
             from .gated_residual_triton import gr_mix_triton
             y_prev = post_prev = None
@@ -771,7 +839,7 @@ class GatedResidual(Module):
                 hc_flush(params)
             try:
                 post, mixed = gr_mix_triton(
-                    s3, self.w_h, self.proj_h, self.upx_h,
+                    s3, self.w_h, *self._fp16_tables(),
                     self.rms_eps, self.rank, self.proj_m, self.use_combine,
                     y_prev = y_prev, post_prev = post_prev,
                 )
@@ -834,8 +902,13 @@ class GatedResidual(Module):
                 dots = torch.empty((R, M, H), dtype = torch.float, device = dev)
                 post = torch.empty((R, H), dtype = torch.float, device = dev) if self.use_combine else None
                 mixed = torch.empty((R, Dh), dtype = torch.half, device = dev)
-            ext.gr_mix(s3, xw, self.proj_h[: self.proj_m], self.upx_h, self.w_h, self.rms_eps, dots, post, mixed,
-                       y_prev, post_prev)
+            if self.int8_tables is not None:
+                proj, proj_s, upx, up_s = self.int8_tables
+                ext.gr_mix(s3, xw, proj, upx, self.w_h, self.rms_eps, dots, post, mixed, y_prev, post_prev,
+                           proj_s, up_s)
+            else:
+                ext.gr_mix(s3, xw, self.proj_h[: self.proj_m], self.upx_h, self.w_h, self.rms_eps, dots, post, mixed,
+                           y_prev, post_prev)
         else:
             sub = _gr_sub_chunk if (_gr_sub_chunk > 0 and R > _gr_sub_chunk) else R
             if self.tiled:
@@ -858,7 +931,7 @@ class GatedResidual(Module):
                     numel = math.prod(shape)
                     buf = torch.empty((1 << (numel - 1).bit_length(),), dtype = dtype, device = dev)
                     return buf[: numel].view(shape)
-                Mpad = self.proj_h.shape[0]
+                Mpad = self.proj_pad
                 proj_i8, proj_sb, up_i8, up_sb = self._tiled_tables(ws)
                 post = ws((R, H), torch.float) if self.use_combine else None
                 mixed = ws((R, Dh), torch.half)

@@ -189,7 +189,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("gr_mix", &gr_mix, "gr_mix",
           py::arg("streams"), py::arg("wstreams"), py::arg("fn"), py::arg("upt"), py::arg("w"),
           py::arg("rms_eps"), py::arg("dots"), py::arg("post"), py::arg("mixed"),
-          py::arg("y_prev") = py::none(), py::arg("post_prev") = py::none());
+          py::arg("y_prev") = py::none(), py::arg("post_prev") = py::none(),
+          py::arg("fn_scale") = py::none(), py::arg("up_scale") = py::none());
     m.def("gr_mix_tiled", &gr_mix_tiled, "gr_mix_tiled",
           py::arg("streams"), py::arg("w"), py::arg("proj_i8"), py::arg("proj_sb"),
           py::arg("up_i8"), py::arg("up_sb"), py::arg("rms_eps"), py::arg("M"),
@@ -204,6 +205,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("dm"), py::arg("t_out"), py::arg("post_out"), py::arg("H"));
     m.def("gr_mix_gate_upx", &gr_mix_gate_upx, "gr_mix_gate_upx",
           py::arg("t_in"), py::arg("upx_h"), py::arg("xw_in"), py::arg("mixed_out"));
+    m.def("gr_dequant_tables", &gr_dequant_tables, "gr_dequant_tables",
+          py::arg("proj"), py::arg("proj_s"), py::arg("upx"), py::arg("up_s"),
+          py::arg("proj_h"), py::arg("upx_h"));
     m.def("routing_std", &routing_std, "routing_std");
     m.def("routing_gemm_det", &routing_gemm_det, "routing_gemm_det");
     m.def("det_quant_weight", &det_quant_weight, "det_quant_weight");

@@ -157,7 +157,7 @@ def test_source_weights_released(device):
     # One table set serves both kernel paths: the fp16 projection stays (the decode kernel reads it and the tiled
     # path derives its int8 tables per call), the checkpoint-layout up goes (the repacked copy remains)
     assert m2.up_h is None
-    assert m2.proj_h is not None and m2.upx_h is not None
+    assert all(t is not None for t in m2._fp16_tables())
     assert not any(k for k in vars(m2) if k in ("fn_h", "proj_i8", "up_i8"))
     x = torch.randn(1, 100, 4, 256, device = device)
     m2._mix(x)                                   # tiled path still works
@@ -669,3 +669,39 @@ def test_hc_pending_pointer_mismatch_warns_once(device, R, use_cuda, monkeypatch
     rt_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
     assert len(rt_warns) == 1
     assert "hc_pending" in str(rt_warns[0].message)
+
+
+@pytest.mark.skipif(not getattr(ext, "HAS_GR_MIX_CUDA", False), reason = "CUDA only")
+@pytest.mark.parametrize("D, rank, use_combine", [(2048, 256, True), (2048, 256, False), (1024, 320, True)])
+def test_int8_tables(device, D, rank, use_combine):
+    # EXL3_GR_INT8: every decode row count and stream input form, and the prefill paths, must compute what the fp16
+    # kernels compute from the dequantized tables
+    q, ref = make_site(device, D, rank, use_combine), make_site(device, D, rank, use_combine)
+    q._quantize_tables()
+    assert q.proj_h is None and q.upx_h is None
+    assert sum(t.numel() * t.element_size() for t in q.int8_tables) < 0.53 * 2 * (ref.proj_m + rank) * 4 * D
+    proj_h, upx_h = q._fp16_tables()
+    assert rel(proj_h, ref.proj_h) < 1 / 127 and rel(upx_h, ref.upx_h) < 1 / 127
+    ref.proj_h, ref.upx_h = proj_h, upx_h
+
+    for R in [1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 17, 32, 64, 65, 100]:
+        torch.manual_seed(R)
+        x = torch.randn(1, R, 4, D, device = device) * 3.0
+        y = torch.randn(1, R, D, device = device, dtype = torch.half)
+        post = torch.rand(1, R, 4, device = device) * 2
+        for mode in ("plain", "weighted", "folded"):
+            out = []
+            for m in (q, ref):
+                s, params = x.clone(), {}
+                if mode == "weighted":
+                    params["gr_weighted"] = (m, s.data_ptr(), s.view(R, 4, D) * m.w_h.float().view(1, 4, D))
+                elif mode == "folded":
+                    params["hc_pending"] = (s, y.view(R, D).clone(), post.view(R, 4).clone(), None)
+                p, mixed = m._mix(s, params = params)
+                out.append((None if p is None else p.clone(), mixed.clone(), s))
+            (p_q, mix_q, s_q), (p_r, mix_r, s_r) = out
+            assert rel(mix_q, mix_r) < 3e-3, (R, mode)
+            # 9 to 64 rows take the decode kernels with int8 tables and the prefill kernels with fp16
+            assert rel(s_q, s_r) < 1e-6 if 8 < R <= 64 else torch.equal(s_q, s_r), (R, mode)
+            if use_combine:
+                assert rel(p_q, p_r) < 1e-3, (R, mode)

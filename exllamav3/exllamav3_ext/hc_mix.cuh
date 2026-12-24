@@ -113,7 +113,9 @@ void gr_mix
     c10::optional<at::Tensor> post,
     at::Tensor mixed,
     const c10::optional<at::Tensor>& y_prev = c10::nullopt,
-    const c10::optional<at::Tensor>& post_prev = c10::nullopt
+    const c10::optional<at::Tensor>& post_prev = c10::nullopt,
+    const c10::optional<at::Tensor>& fn_scale = c10::nullopt,
+    const c10::optional<at::Tensor>& up_scale = c10::nullopt
 );
 
 // Tiled deterministic GatedResidual mix for prefill row counts (hc_mix_tiled.cu)
@@ -166,4 +168,14 @@ void gr_mix_gate_upx
     const at::Tensor& upx_h,
     const at::Tensor& xw_in,
     at::Tensor mixed_out
+);
+
+void gr_dequant_tables
+(
+    const at::Tensor& proj,
+    const at::Tensor& proj_s,
+    const at::Tensor& upx,
+    const at::Tensor& up_s,
+    at::Tensor proj_h,
+    at::Tensor upx_h
 );
