@@ -44,9 +44,14 @@ constexpr int ROWS = 8;                         // slots of one expert per block
 template <bool WIDE> constexpr int tile_warps()   { return WIDE ? 8 : WK; }
 template <bool WIDE> constexpr int tile_threads() { return tile_warps<WIDE>() * 32; }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
-template <bool WIDE> constexpr int tile_min_blocks() { return WIDE ? 3 : 2; }
+template <bool WIDE, int bits = 4> constexpr int tile_min_blocks() { return WIDE ? 3 : 2; }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+// Ada (sm_89) shares Ampere consumer's 64K regs/SM & 48 warps/SM; capping WIDE bits <= 4
+// (covering a/b and HALF variants k1..k4, h1..h3) at 80 regs lifts exl3_moe_coop_b_kernel from
+// 2 to 3 blocks/SM with 0 bytes register spill across all instantiated kernels.
+template <bool WIDE, int bits = 4> constexpr int tile_min_blocks() { return (WIDE && bits <= 4) ? 3 : 1; }
 #else
-template <bool WIDE> constexpr int tile_min_blocks() { return 1; }
+template <bool WIDE, int bits = 4> constexpr int tile_min_blocks() { return 1; }
 #endif
 template <bool WIDE> constexpr int tile_wnt()     { return WIDE ? 4 : WNT; }
 template <bool WIDE> constexpr int tile_wcols()   { return tile_wnt<WIDE>() * 16; }
@@ -785,7 +790,7 @@ __global__ void exl3_moe_coop_rot_kernel(const MoeCoopParams p);
 // bias, activation, down-input rotation) by the last arrival per (slot, chunk)
 
 template <int bits, int cb, bool WIDE, bool HALF = false>
-__global__ __launch_bounds__(tile_threads<WIDE>(), tile_min_blocks<WIDE>())
+__global__ __launch_bounds__(tile_threads<WIDE>(), tile_min_blocks<WIDE, bits>())
 void exl3_moe_coop_a_kernel(const MoeCoopParams p)
 {
     constexpr int WARPS = tile_warps<WIDE>();
@@ -915,7 +920,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
 // expert and stores the trimmed row
 
 template <int bits, int cb, bool WIDE, bool HALF = false>
-__global__ __launch_bounds__(tile_threads<WIDE>(), tile_min_blocks<WIDE>())
+__global__ __launch_bounds__(tile_threads<WIDE>(), tile_min_blocks<WIDE, bits>())
 void exl3_moe_coop_b_kernel(const MoeCoopParams p)
 {
     constexpr int WARPS = tile_warps<WIDE>();
