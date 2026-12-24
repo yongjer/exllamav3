@@ -773,10 +773,11 @@ class PLELayer(Module):
             n = input_ids.shape[0] * input_ids.shape[1]
             if n < PREFETCH_MIN_TOKENS:
                 tbl = self.ple_embedding.table
-                if tbl is None or not tbl.on_disk or tbl._decode_warm_streak >= 4:
+                if tbl is None or not tbl.on_disk or (n == 1 and tbl._decode_warm_streak >= 4):
                     return
-                if _ple_decode_fast and input_ids.shape[0] == 1 and input_ids.shape[1] == 1 and not self.stateless:
-                    history, _, _ = self._build_decode_history([int(input_ids.item())], params)
+                if _ple_decode_fast and input_ids.shape[0] == 1 and 1 <= input_ids.shape[1] <= 16 and not self.stateless:
+                    raw_toks = [int(input_ids.item())] if input_ids.shape[1] == 1 else [int(v) for v in input_ids[0].tolist()]
+                    history, _, _ = self._build_decode_history(raw_toks, params)
                     if history is not None:
                         self.ple_embedding.prefetch_decode(history)
                     return

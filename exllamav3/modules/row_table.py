@@ -412,7 +412,7 @@ class RowTable:
                 return e
         return None
 
-    def _gather_rows_async(self, uids: torch.Tensor, out: torch.Tensor) -> tuple[list[int], object | None, bool]:
+    def _gather_rows_async(self, uids: torch.Tensor, out: torch.Tensor, async_prefetch: bool = False) -> tuple[list[int], object | None, bool]:
         """Return (handles, commit_cb, full_cache_hit) for a gather into the staging buffer.
         A synchronous read and a full cache hit both return no handles.
         Call commit_cb, if present, after waiting on the handles to copy missed rows into
@@ -424,7 +424,7 @@ class RowTable:
             if n_miss == 0:
                 return [], None, True
             miss_out = torch.empty((n_miss, *self.stores[0].row_shape), dtype = self.row_dtype)
-            handles = self._gather_rows_uncached(miss_uids, miss_out)
+            handles = self._gather_rows_uncached(miss_uids, miss_out, async_prefetch = async_prefetch)
 
             def _commit(copy_out: bool = True):
                 rc.commit(miss_idx, miss_uids, miss_out, out if copy_out else None)
@@ -433,9 +433,9 @@ class RowTable:
                 _commit(copy_out = True)
                 return [], None, False
             return handles, _commit, False
-        return self._gather_rows_uncached(uids, out), None, False
+        return self._gather_rows_uncached(uids, out, async_prefetch = async_prefetch), None, False
 
-    def _gather_rows_uncached(self, uids: torch.Tensor, out: torch.Tensor) -> list[int]:
+    def _gather_rows_uncached(self, uids: torch.Tensor, out: torch.Tensor, async_prefetch: bool = False) -> list[int]:
         stores = self.stores
         if len(stores) > 1:
             # One searchsorted for every shard boundary
@@ -443,6 +443,9 @@ class RowTable:
             cuts = torch.searchsorted(uids, bounds).tolist() + [uids.numel()]
         else:
             cuts = [uids.numel()]
+        # Multi-token async prefetch across shards: skip inline RWF_NOWAIT syscalls on the main thread
+        # so the GPU starts Layer 0 immediately while the C++ worker pool reads all shards in parallel.
+        try_inline = (not async_prefetch) or (uids.numel() <= 16)
         handles = []
         i0 = 0
         try:
@@ -462,11 +465,12 @@ class RowTable:
                                 ext.ngram_gather_cpu(store._ensure_open(), store.abs_offset,
                                                      store.row_bytes, uids[i : i + 1], base, out[i : i + 1])
                         else:
-                            h = ext.ngram_gather_start_cpu(
+                            args = (
                                 store._ensure_open(), store.abs_offset, store.row_bytes,
                                 seg if seg.is_contiguous() else seg.contiguous(),
                                 base, store.num_rows, out[i0 : i1],
                             )
+                            h = ext.ngram_gather_start_cpu(*args) if try_inline else ext.ngram_gather_start_cpu(*args, False)
                             if h:
                                 handles.append(h)
                     else:
@@ -499,7 +503,7 @@ class RowTable:
         completes inline. Elsewhere resolve here and let the C++ pool handle cold reads."""
         if not PREFETCH_ENABLED or self.stores is None or not self.on_disk:
             return
-        if self._decode_warm_streak >= 4:
+        if n <= 16 and self._decode_warm_streak >= 4:
             return
         if _WINDOWS:
             self.prefetch(ids, n, resolve)
@@ -513,14 +517,17 @@ class RowTable:
                 pin.event.synchronize()
             uids, in_order = resolve(ids_c, pin)
             U = uids.numel()
-            handles, commit, _ = self._gather_rows_async(uids, pin.packed[:U])
+            handles, commit, _ = self._gather_rows_async(uids, pin.packed[:U], async_prefetch = True)
         except BaseException:
             pin.held = False
             raise
-        if handles:
-            self._decode_warm_streak = 0
-        else:
-            self._decode_warm_streak += 1
+        # Only track inline warmth when try_inline was enabled (U <= 16); larger multi-token
+        # gathers always dispatch to the worker pool to overlap Layer 0 even when warm.
+        if U <= 16:
+            if handles:
+                self._decode_warm_streak = 0
+            else:
+                self._decode_warm_streak += 1
         self._decode_pending = {
             "ids": ids_c,
             "pin": pin,

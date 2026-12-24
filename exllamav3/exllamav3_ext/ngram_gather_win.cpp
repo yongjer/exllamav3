@@ -355,9 +355,11 @@ int64_t ngram_gather_start_cpu
     const at::Tensor& uids,
     int64_t uid_base,
     int64_t num_rows,
-    at::Tensor out
+    at::Tensor out,
+    bool try_inline
 )
 {
+    (void) try_inline;
     TORCH_CHECK(uids.device().is_cpu() && uids.dtype() == at::kLong && uids.is_contiguous(),
                 "ngram_gather_start_cpu: uids must be contiguous int64 CPU");
     int64_t U = uids.numel();

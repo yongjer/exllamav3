@@ -336,18 +336,20 @@ def test_ngram_gather_empty_rows(table_file):
 
 
 @pytest.mark.platform("linux")
-@pytest.mark.parametrize("case", ["one", "scattered_16", "scattered_300", "runs_200"])
-def test_ngram_gather_async(table_file, case):
+@pytest.mark.parametrize("case", ["one", "scattered_16", "scattered_64", "scattered_300", "runs_200"])
+@pytest.mark.parametrize("try_inline", [True, False], ids = ["inline", "async_pool"])
+def test_ngram_gather_async(table_file, case, try_inline):
     _, fd, base, row_bytes, _ = table_file
     uids = {
         "one": [1234],
         "scattered_16": scattered(16, 21),
+        "scattered_64": scattered(64, 24),
         "scattered_300": scattered(300, 22),
         "runs_200": scattered(200, 23, runs = True),
     }[case]
     u = torch.tensor(uids, dtype = torch.int64)
     out = torch.full((len(uids) + 2, row_bytes // 2), -1, dtype = torch.int16)
-    h = ext.ngram_gather_start_cpu(fd, base, row_bytes, u, 0, ROWS, out)
+    h = ext.ngram_gather_start_cpu(fd, base, row_bytes, u, 0, ROWS, out, try_inline)
     ext.ngram_gather_wait_cpu(h)
     assert rows_equal(out[: len(uids)], expect_rows(table_file, uids))
     assert (out[len(uids):] == -1).all()

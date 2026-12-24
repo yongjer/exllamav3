@@ -10,6 +10,11 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <climits>
+#endif
 #include <unordered_map>
 #endif
 #include <algorithm>
@@ -891,6 +896,8 @@ struct GatherJob
     std::vector<int64_t> uids_owned;
     std::vector<std::pair<int64_t, int64_t>> tasks;   // uid-index spans [i0, i1)
     size_t next = 0;                                  // guarded by GatherPool::mx
+    size_t woken = 0;                                 // guarded by GatherPool::mx
+    size_t max_workers = 0;                           // guarded by GatherPool::mx
     size_t pending = 0;                               // guarded by done_mx
     std::atomic<bool> failed { false };
     std::mutex done_mx;
@@ -900,7 +907,11 @@ struct GatherJob
 struct GatherPool
 {
     std::mutex mx;
+    #ifdef __linux__
+    std::atomic<uint32_t> wake_seq { 0 };
+    #else
     std::condition_variable cv_work;
+    #endif
     std::deque<GatherJob*> jobs;
     bool started = false;
 
@@ -940,18 +951,56 @@ struct GatherPool
         }
     }
 
+    inline void wake_workers(size_t n_wake)
+    {
+        if (!n_wake) return;
+        #ifdef __linux__
+        int wake_n = (n_wake >= (size_t) GATHER_POOL_THREADS) ? INT_MAX : (int) n_wake;
+        syscall(SYS_futex, &wake_seq, FUTEX_WAKE_PRIVATE, wake_n, nullptr, nullptr, 0);
+        #else
+        if (n_wake < (size_t) GATHER_POOL_THREADS)
+            for (size_t i = 0; i < n_wake; ++i) cv_work.notify_one();
+        else
+            cv_work.notify_all();
+        #endif
+    }
+
     void worker()
     {
         std::unique_lock<std::mutex> lk(mx);
         while (true)
         {
-            cv_work.wait(lk, [&] { return !jobs.empty(); });
+            while (jobs.empty())
+            {
+                #ifdef __linux__
+                uint32_t seq = wake_seq.load(std::memory_order_relaxed);
+                lk.unlock();
+                syscall(SYS_futex, &wake_seq, FUTEX_WAIT_PRIVATE, seq, nullptr, nullptr, 0);
+                lk.lock();
+                #else
+                cv_work.wait(lk);
+                #endif
+            }
             GatherJob* job = jobs.front();
             size_t idx = job->next++;
             auto span = job->tasks[idx];
+            size_t chain_wake = 0;
             if (job->next >= job->tasks.size())
+            {
                 jobs.pop_front();
+            }
+            else if (job->woken < job->max_workers)
+            {
+                size_t rem_tasks = job->tasks.size() - job->next;
+                size_t rem_workers = job->max_workers - job->woken;
+                chain_wake = std::min<size_t>(2, std::min(rem_tasks, rem_workers));
+                job->woken += chain_wake;
+                #ifdef __linux__
+                if (chain_wake) wake_seq.fetch_add(1, std::memory_order_relaxed);
+                #endif
+            }
             lk.unlock();
+            if (chain_wake) wake_workers(chain_wake);
             read_span(job, span.first, span.second);
             {
                 std::lock_guard<std::mutex> dlk(job->done_mx);
@@ -964,24 +1013,32 @@ struct GatherPool
 
     void submit(GatherJob* job, size_t max_workers = (size_t) GATHER_POOL_THREADS)
     {
-        std::unique_lock<std::mutex> lk(mx);
-        if (!started)
+        size_t init_wake = 0;
         {
-            started = true;
-            // The workers wait on the device, not the CPU: their number is the queue depth of a cold
-            // gather, and NVMe arrays keep scaling well past one read in flight per core
-            for (int i = 0; i < GATHER_POOL_THREADS; ++i)
-                std::thread(&GatherPool::worker, this).detach();
+            std::unique_lock<std::mutex> lk(mx);
+            if (!started)
+            {
+                started = true;
+                // The workers wait on the device, not the CPU: their number is the queue depth of a cold
+                // gather, and NVMe arrays keep scaling well past one read in flight per core
+                for (int i = 0; i < GATHER_POOL_THREADS; ++i)
+                    std::thread(&GatherPool::worker, this).detach();
+            }
+            job->next = 0;
+            job->pending = job->tasks.size();
+            job->max_workers = std::min(job->tasks.size(), std::max<size_t>(1, max_workers));
+            // Chained wakes: submitter wakes at most 2 workers (keeping main-thread dispatch ~5us
+            // without preempting it with dozens of runnable threads); each worker fans out 2x while
+            // tasks remain, reaching full NVMe queue depth in O(log2 N) hops off the critical path.
+            init_wake = std::min<size_t>(2, job->max_workers);
+            job->woken = init_wake;
+            jobs.push_back(job);
+            #ifdef __linux__
+            wake_seq.fetch_add(1, std::memory_order_relaxed);
+            #endif
         }
-        job->next = 0;
-        job->pending = job->tasks.size();
-        size_t n_wake = std::min(job->tasks.size(), std::max<size_t>(1, max_workers));
-        jobs.push_back(job);
-        // Wake only as many workers as needed for this gather's concurrency
-        if (n_wake < (size_t) GATHER_POOL_THREADS)
-            for (size_t i = 0; i < n_wake; ++i) cv_work.notify_one();
-        else
-            cv_work.notify_all();
+        // Wake outside mx and never touch `job` past unlock (it may already have completed and been freed).
+        wake_workers(init_wake);
     }
 
     void drain_and_wait(GatherJob* job)
@@ -1046,6 +1103,9 @@ static void build_tasks(
     }
 }
 
+// Gathers above this many runs (prefill-sized) probe page-cache warmth and use mmap memcpy
+constexpr size_t GATHER_LARGE_MIN_RUNS = 256;
+
 static size_t prepare_large_gather(
     GatherJob* job,
     const std::vector<std::pair<int64_t, int64_t>>& runs,
@@ -1053,9 +1113,13 @@ static size_t prepare_large_gather(
 )
 {
     size_t max_tasks = 4 * (size_t) GATHER_POOL_THREADS;
-    size_t max_workers = (size_t) GATHER_POOL_THREADS;
-    if (runs.size() > GATHER_INLINE_MAX_RUNS)
+    // Medium gathers (<= GATHER_LARGE_MIN_RUNS, e.g. multi-token spec verify) skip the main-thread
+    // fstat + RWF_NOWAIT probe and cap worker fan-out at 32 (enough for full NVMe QD when cold
+    // without waking 128 threads on low-core hosts when warm).
+    size_t max_workers = std::min<size_t>(runs.size(), 32);
+    if (runs.size() > GATHER_LARGE_MIN_RUNS)
     {
+        max_workers = (size_t) GATHER_POOL_THREADS;
         auto reg = mmap_cache()->get(job->fd);
         if (reg)
         {
@@ -1164,7 +1228,8 @@ int64_t ngram_gather_start_cpu
     const at::Tensor& uids,          // (U) int64 CPU, sorted ascending
     int64_t uid_base,                // subtracted from uids (shard-local row index)
     int64_t num_rows,                // valid shard row count [uid_base, uid_base + num_rows)
-    at::Tensor out                   // (U, row_bytes / itemsize) CPU, contiguous
+    at::Tensor out,                  // (U, row_bytes / itemsize) CPU, contiguous
+    bool try_inline                  // if false, submit directly to worker pool without inline preadv2
 )
 {
     TORCH_CHECK(uids.device().is_cpu() && uids.dtype() == at::kLong && uids.is_contiguous(),
@@ -1199,7 +1264,7 @@ int64_t ngram_gather_start_cpu
     size_t n_runs = runs.size();
 
     #ifdef RWF_NOWAIT
-    if (n_runs <= GATHER_INLINE_MAX_RUNS)
+    if (try_inline && n_runs <= GATHER_INLINE_MAX_RUNS)
     {
         size_t left = 0;
         for (size_t r = 0; r < n_runs; ++r)

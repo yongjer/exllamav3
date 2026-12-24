@@ -111,7 +111,8 @@ int64_t ngram_gather_start_cpu
     const at::Tensor& uids,
     int64_t uid_base,
     int64_t num_rows,
-    at::Tensor out
+    at::Tensor out,
+    bool try_inline = true
 );
 
 void ngram_gather_wait_cpu
