@@ -1,6 +1,7 @@
 from __future__ import annotations
 from typing_extensions import override
 import torch
+from ...ext import exllamav3_ext as ext
 from ...util.device_copy import to_device
 from ...model.config import Config
 from ...modules import Module, Linear, RMSNorm
@@ -78,6 +79,7 @@ class Qwen4ExpMTPInputLayer(Module):
         self.register_submodule(self.fc_embedding)
 
         self.norm_hidden_w_raw = None
+        self.norm_hidden_w_h = None
         self.norm_hidden_w = None
 
         # Populated by attach_to()
@@ -94,12 +96,13 @@ class Qwen4ExpMTPInputLayer(Module):
         super().load(device, **kwargs)
         w = self.config.stc.get_tensor(f"{self.key}.pre_fc_norm_hidden.weight", device, no_defer = True)
         self.norm_hidden_w_raw = w
+        self.norm_hidden_w_h = w.contiguous() if w.dtype in (torch.half, torch.bfloat16) else w.half().contiguous()
         self.norm_hidden_w = (w.float() + 1.0).view(self.hc_mult, self.hidden_size).contiguous()
 
     @override
     def unload(self):
         super().unload()
-        self.norm_hidden_w_raw = self.norm_hidden_w = None
+        self.norm_hidden_w_raw = self.norm_hidden_w_h = self.norm_hidden_w = None
 
     @override
     def get_tensors(self):
@@ -147,11 +150,20 @@ class Qwen4ExpMTPInputLayer(Module):
             f"Qwen4Exp MTP token/state shape mismatch: {tuple(x.shape)} vs {tuple(target_hidden.shape)}"
         bsz, seq = x.shape
         y = get_for_device(params, "target_hidden", self.device)
-        stack = y.view(bsz, seq, self.hc_mult, self.hidden_size).float()
+        hc = self.hc_mult * self.hidden_size
         # Match Qwen4 MTP reference (GemmaRMSNorm over the full flattened hc_mult * hidden_size width)
-        normed = stack * torch.rsqrt(stack.pow(2).mean(dim = (-2, -1), keepdim = True) + self.rms_eps) \
-            * self.norm_hidden_w
-        h = self.fc_hidden.forward(normed.half().contiguous(), params)         # (b, s, H, D)
+        if y.is_cuda and y.dtype in (torch.half, torch.float) and hc % 4 == 0 and self.norm_hidden_w_h is not None:
+            y_2d = y.reshape(-1, hc)
+            if not y_2d.is_contiguous():
+                y_2d = y_2d.contiguous()
+            normed = torch.empty(y_2d.shape, dtype = torch.half, device = self.device)
+            ext.rms_norm(y_2d, self.norm_hidden_w_h, normed, self.rms_eps, 1.0, 1.0, False, False, 1)
+            normed = normed.view(bsz, seq, self.hc_mult, self.hidden_size)
+        else:
+            stack = y.view(bsz, seq, self.hc_mult, self.hidden_size).float()
+            normed = (stack * torch.rsqrt(stack.pow(2).mean(dim = (-2, -1), keepdim = True) + self.rms_eps)
+                      * self.norm_hidden_w).half().contiguous()
+        h = self.fc_hidden.forward(normed, params, out_dtype = torch.float if self.stream_tap else torch.half)
 
         # Token embedding via the attached model (output rank's embedding module runs in this process)
         attached = self.attached_model()
@@ -161,11 +173,11 @@ class Qwen4ExpMTPInputLayer(Module):
             emb_mod = attached.tp_output_rank_modules()[0]
             emb = emb_mod.forward(emb_mod.prepare_for_device(x, params), params, out_dtype = torch.half)
         emb = self.pre_fc_norm_embedding.forward(to_device(emb, self.device), params)
-        emb = self.fc_embedding.forward(emb, params)                           # (b, s, D)
+        emb = self.fc_embedding.forward(emb, params, out_dtype = torch.float if self.stream_tap else torch.half)
 
         if self.stream_tap:
-            streams = h.float() + emb.float().unsqueeze(-2)
+            streams = h.add_(emb.unsqueeze(-2))
         else:
             streams = (h.float().mean(dim = -2) + emb.float()) \
-                .unsqueeze(-2).expand(-1, -1, self.hc_mult, -1)
-        return to2(streams.contiguous(), out_dtype, self.out_dtype)
+                .unsqueeze(-2).expand(-1, -1, self.hc_mult, -1).contiguous()
+        return to2(streams, out_dtype, self.out_dtype)

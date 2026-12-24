@@ -1384,14 +1384,20 @@ class Generator:
         # every row's running product of estimated conditional acceptance probabilities falls
         # below the confidence target, keeping the first low-confidence token as the label probe
         cal = self.draft_calibrator
-        conf_cols = []
+        # Stage per-step pinned rows as (step, batch_size) so every step's copy is contiguous even for batch_size > 1
+        conf_step = self._staging("draft_conf_step", window, batch_size, torch.float) if (cal is not None and not block) else None
+        conf_n = 0
         reach = None
         # The drafted ids stay on the device inside the loop: each step's argmax feeds the next step's
         # input directly (with the sparse head, together with the token's embedding row, so the embedding
         # table is never consulted), and the window comes back to pinned memory in one copy at the end
         draft_cols = []
         draft_emb = None
-        embed_device = self.model.modules[0].device
+        embed_mod = self.model.modules[0]
+        embed_device = embed_mod.device
+        embed_wants_cpu = embed_mod.caps.get("x_cpu", False) or embed_device == torch.device("cpu")
+        ids_step = self._staging("draft_ids_step", window, batch_size, torch.long) if (embed_wants_cpu and not block) else None
+        ids_copied = 0
         # A drafter without K/V of its own reads the target's cache (and window rings) at the K/V position
         # of the round; its query position stays at the last accepted token for every step, as the
         # reference implementation drafts
@@ -1414,8 +1420,15 @@ class Generator:
             step_seqlens = self._staging("draft_step_seqlens", n_steps, batch_size)
             for i in range(n_steps):
                 torch.add(cache_seqlens, i, out = step_seqlens[i])
+        static_dev_ids = {id(block_index)}
+        if target_kv:
+            static_dev_ids.add(id(kv_seqlens))
+            static_dev_ids.add(id(kv_positions))
+        static_dev_cache = {}
         for idx in range(1 if block else window):
+            dev_cache = dict(static_dev_cache)
             params = {
+                "dev_cache": dev_cache,
                 "target_hidden": temp_hidden,
                 "target_aux": temp_aux,
                 "attn_mode": "flash_attn",
@@ -1437,15 +1450,16 @@ class Generator:
                 params["draft_window"] = window
                 params["draft_block_window"] = block_window
             batch_state = self.draft_model.forward(batch_ids, params)
+            if idx == 0:
+                for k, v in dev_cache.items():
+                    if k[0] in static_dev_ids:
+                        static_dev_cache[k] = v
             self._mtp_stepped = True
             lm_head = self.model.modules[self.model.logit_layer_idx]
             batch_state = lm_head.prepare_for_device(batch_state, params)
             new_ids = self.draft_model.sample_from_state(batch_state, params)
             draft_cols.append(new_ids)
             draft_emb = params.get("draft_embedding")
-            # Without a row from the sparse head, the next step looks the token up in the embedding table,
-            # which wants the ids on its own device (a host round trip for a CPU-resident table, as before)
-            batch_ids = new_ids if draft_emb is not None else to_device(new_ids, embed_device)
             # Drafters that re-project their state for the next step hand it back through params
             temp_hidden = params["next_target_hidden"] if "next_target_hidden" in params else batch_state
             draft_conf = params.get("draft_conf")
@@ -1462,20 +1476,50 @@ class Generator:
                     if window == 0:
                         return None
                 break
-            if cal is not None and draft_conf is not None:
-                c = draft_conf.float().cpu()
-                conf_cols.append(c)
-                est = [cal.estimate(v) for v in c.view(-1).tolist()]
-                reach = est if reach is None else [r * e for r, e in zip(reach, est)]
-                if idx + 1 < window and max(reach) < cal.confidence:
-                    window = idx + 1
-                    break
-        self.draft_ids_pinned[:batch_size, :window].copy_(torch.cat(draft_cols, dim = 1)[:, :window])
+            has_conf = cal is not None and draft_conf is not None
+            same_dev = has_conf and (new_ids.device == draft_conf.device)
+            need_cpu_id = ids_step is not None and draft_emb is None
+            c_dev = None
+            if has_conf:
+                c_dev = draft_conf.view(batch_size)
+                if c_dev.dtype != torch.float:
+                    c_dev = c_dev.float()
+            if idx + 1 < window:
+                if need_cpu_id:
+                    # Pair the CPU embedding id readback with the confidence sync on the same device/stream
+                    # so TableEmbedding does not trigger a second pageable DtoH sync after fc_hidden
+                    ids_step[idx].copy_(new_ids.view(batch_size), non_blocking = same_dev)
+                    ids_copied += 1
+                    batch_ids = ids_step[idx].view(batch_size, 1)
+                else:
+                    batch_ids = new_ids if draft_emb is not None else to_device(new_ids, embed_device)
+                if has_conf:
+                    conf_step[idx].copy_(c_dev)
+                    conf_n = idx + 1
+                    est = [cal.estimate(v) for v in conf_step[idx].tolist()]
+                    reach = est if reach is None else [r * e for r, e in zip(reach, est)]
+                    if max(reach) < cal.confidence:
+                        window = idx + 1
+                        break
+            else:
+                # Last step cannot break early: enqueue async confidence copy (when on the same device)
+                # and share the single sync with the draft ids readback
+                if has_conf:
+                    conf_step[idx].copy_(c_dev, non_blocking = same_dev)
+                    conf_n = idx + 1
+                if ids_step is not None and ids_copied == idx:
+                    ids_step[idx].copy_(new_ids.view(batch_size))
+                    ids_copied += 1
 
-        if conf_cols and len(conf_cols) == window:
+        if ids_step is not None and ids_copied == window:
+            self.draft_ids_pinned[:batch_size, :window].copy_(ids_step[:window].t())
+        else:
+            self.draft_ids_pinned[:batch_size, :window].copy_(torch.cat(draft_cols, dim = 1)[:, :window])
+
+        if conf_step is not None and conf_n == window:
             self._draft_conf_round = {
                 "ids": self.draft_ids_pinned[:batch_size, :window],
-                "conf": torch.cat(conf_cols, dim = 1),
+                "conf": conf_step[:window].t().contiguous(),
                 "window": window,
             }
 
@@ -2517,6 +2561,12 @@ class Generator:
                         "indexed_embeddings": active_embeddings,
                         "target_hidden": hidden[0] if len(hidden) == 1 else torch.cat(hidden, dim = 0),
                     })
+            # Pre-stage K+1 seqlens for all rows once in pinned memory so per-job slices avoid
+            # pageable allocations and cannot overwrite each other while prefills are in flight
+            p_mtp_seqlens = None
+            if p_cache_seqlens is not None:
+                p_mtp_seqlens = self._staging("mtp_prefill_seqlens", batch_size)
+                torch.add(p_cache_seqlens[:batch_size], 1, out = p_mtp_seqlens)
             accepted_idx = 0
             for job, a_idx, b_idx in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
                 if a_idx == b_idx:
@@ -2541,7 +2591,7 @@ class Generator:
                             "attn_mode": "flash_attn",
                             "block_table": block_index[a_idx:b_idx],
                             "cache": self.draft_cache,
-                            "cache_seqlens": p_cache_seqlens[a_idx:b_idx] + 1,
+                            "cache_seqlens": p_mtp_seqlens[a_idx:b_idx],
                             "target_hidden": target_hidden[a_idx:b_idx, :accepted_length - 1, :],
                         },
                     )
