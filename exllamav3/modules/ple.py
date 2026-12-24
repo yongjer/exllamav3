@@ -712,7 +712,7 @@ class PLELayer(Module):
         return tok
 
     def _build_decode_history(self, raw_toks: list[int], params: dict):
-        """Zero-allocation (1, ctx + seq) CPU history builder for small-seq decode (seq <= 8)."""
+        """Zero-allocation (1, ctx + seq) CPU history builder for small-seq decode (seq <= 16)."""
         ctx = self.ple_embedding.context_len
         seq = len(raw_toks)
         need = ctx + seq
@@ -823,10 +823,10 @@ class PLELayer(Module):
         params.pop("ple_keep_rows", None)
         save_history = params.get("recurrent_history", False)
 
-        # Small-seq decode fast path (seq <= 8): avoids redundant _prepare_ids / _state_history allocations,
-        # skips 5 separate conv_state GPU copies, and collapses all post-matmul ops + in-place
-        # conv_state shift + in-place streams update into one CUDA kernel.
-        if bsz == 1 and 1 <= seq <= 8 and not save_history and not self.stateless and self._can_decode_fast(x):
+        # Small-seq decode fast path (seq <= 16, including speculative verification with save_history):
+        # avoids redundant _prepare_ids / _state_history allocations, skips separate conv_state GPU copies,
+        # and collapses all post-matmul ops + conv_state update + in-place streams update into one CUDA kernel.
+        if bsz == 1 and 1 <= seq <= 16 and not self.stateless and self._can_decode_fast(x):
             raw_toks = [int(ids.item())] if seq == 1 else [int(v) for v in ids[0].tolist()]
             keep_flags = []
             for rt in raw_toks:
@@ -848,7 +848,7 @@ class PLELayer(Module):
                     if rsl is not None:
                         conv_state, id_state = rsl.get_state_tensors()
                         if win:
-                            if conv_state.device == x.device:
+                            if conv_state.device == x.device and (not save_history or conv_state.shape[-1] >= win + seq):
                                 conv_state_slot = conv_state[slot]
                             else:
                                 can_in_place_state = False
@@ -884,10 +884,15 @@ class PLELayer(Module):
                             key_buf, val_buf,
                             self.norm_key.rms_norm_eps, self.norm_key.constant_bias,
                             self.gate_scale, self.conv_dilation, keep_scale,
+                            save_history,
                         )
                         if id_state is not None:
-                            ctx = self.ple_embedding.context_len
-                            id_state[slot, :ctx].copy_(history[0, -ctx:])
+                            if save_history:
+                                wi = min(id_state.shape[-1], history.shape[-1])
+                                id_state[slot, -wi:].copy_(history[0, -wi:])
+                            else:
+                                ctx = self.ple_embedding.context_len
+                                id_state[slot, :ctx].copy_(history[0, -ctx:])
                         if self.tp_owner is not None:
                             self.tp_collect(params["backend"], x)
                         return x

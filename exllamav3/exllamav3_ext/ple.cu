@@ -307,7 +307,7 @@ __device__ __forceinline__ float ple_read_weight_scalar(const weight_t* addr)
         return __half2float(*addr);
 }
 
-template <typename weight_t, bool HAS_CONV>
+template <typename weight_t, bool HAS_CONV, bool SAVE_HISTORY = false>
 __global__ __launch_bounds__(PLE_DEC_THREADS)
 void ple_decode_fused_kernel
 (
@@ -318,13 +318,14 @@ void ple_decode_fused_kernel
     const weight_t* __restrict__ norm_query_w,// (H, D)
     const weight_t* __restrict__ norm_conv_w, // (H, D) or null
     const half* __restrict__ conv_w,          // (H * D, conv_k) fp16 or null
-    half* __restrict__ conv_state,            // (H * D, state_stride) fp16 or null, updated in place
+    half* __restrict__ conv_state,            // (H * D, state_cols) fp16 or null, updated in place
     const int S,
     const int H,
     const int D,
     const int conv_k,
     const int conv_dil,
     const int state_stride,
+    const int state_cols,
     const float rms_eps,
     const float norm_bias,
     const float gate_scale,
@@ -465,11 +466,27 @@ void ple_decode_fused_kernel
                 if (conv_state && win > 0)
                 {
                     half* row = conv_state + c * (size_t) state_stride;
-                    for (int k = 0; k < conv_k - 1; ++k)
-                        acc = fmaf(__half2float(row[k * conv_dil]), __half2float(cw[k]), acc);
-                    for (int j = 0; j < win - 1; ++j)
-                        row[j] = row[j + 1];
-                    row[win - 1] = normed_h;
+                    if constexpr (SAVE_HISTORY)
+                    {
+                        const int start = state_cols - (win + S);
+                        if (t == 0 && start > 0)
+                        {
+                            for (int j = win - 1; j >= 0; --j)
+                                row[start + j] = row[j];
+                        }
+                        const int base = start + t;
+                        for (int k = 0; k < conv_k - 1; ++k)
+                            acc = fmaf(__half2float(row[base + k * conv_dil]), __half2float(cw[k]), acc);
+                        row[start + win + t] = normed_h;
+                    }
+                    else
+                    {
+                        for (int k = 0; k < conv_k - 1; ++k)
+                            acc = fmaf(__half2float(row[k * conv_dil]), __half2float(cw[k]), acc);
+                        for (int j = 0; j < win - 1; ++j)
+                            row[j] = row[j + 1];
+                        row[win - 1] = normed_h;
+                    }
                 }
                 acc = fmaf(__half2float(normed_h), __half2float(cw[conv_k - 1]), acc);
                 float conv_out = acc * __fdividef(1.0f, 1.0f + __expf(-acc));
@@ -513,7 +530,8 @@ void ple_forward_streams_decode
     double norm_bias,
     double gate_scale,
     int64_t conv_dilation,
-    double keep_scale
+    double keep_scale,
+    bool save_history
 )
 {
     py::gil_scoped_release release;
@@ -551,6 +569,7 @@ void ple_forward_streams_decode
     const bool has_conv = conv_w.has_value();
     int conv_k = 0;
     int state_stride = 0;
+    int state_cols = 0;
     half* conv_state_ptr = nullptr;
     const half* conv_w_ptr = nullptr;
     const void* norm_conv_ptr = nullptr;
@@ -569,11 +588,13 @@ void ple_forward_streams_decode
                     "ple_forward_streams_decode: multi-step conv decode requires conv_state");
         if (conv_state.has_value())
         {
+            const int64_t min_cols = save_history ? (win + S) : win;
             TORCH_CHECK(conv_state->dim() == 2 && conv_state->size(0) == hc &&
-                        conv_state->size(1) >= win && conv_state->stride(1) == 1 &&
+                        conv_state->size(1) >= min_cols && conv_state->stride(1) == 1 &&
                         conv_state->dtype() == at::kHalf,
-                        "ple_forward_streams_decode: conv_state must be (H * D, >=win) half with unit inner stride");
+                        "ple_forward_streams_decode: conv_state must be (H * D, >=min_cols) half with unit inner stride");
             state_stride = (int) conv_state->stride(0);
+            state_cols = (int) conv_state->size(1);
             conv_state_ptr = (half*) conv_state->data_ptr();
         }
         conv_w_ptr = (const half*) conv_w->data_ptr();
@@ -584,11 +605,12 @@ void ple_forward_streams_decode
     at::mm_out(key_buf, emb2, key_w);
     at::mm_out(val_buf, emb2, value_w);
 
-    auto launch = [&] (auto tag_w, auto tag_conv)
+    auto launch = [&] (auto tag_w, auto tag_conv, auto tag_hist)
     {
         using wt = decltype(tag_w);
         constexpr bool hc_flag = decltype(tag_conv)::value;
-        ple_decode_fused_kernel<wt, hc_flag><<<(unsigned int) H, PLE_DEC_THREADS, 0, stream>>>
+        constexpr bool hist_flag = decltype(tag_hist)::value;
+        ple_decode_fused_kernel<wt, hc_flag, hist_flag><<<(unsigned int) H, PLE_DEC_THREADS, 0, stream>>>
         (
             (float*) streams.data_ptr(),
             (const half*) key_buf.data_ptr(),
@@ -604,6 +626,7 @@ void ple_forward_streams_decode
             conv_k,
             (int) conv_dilation,
             state_stride,
+            state_cols,
             (float) rms_eps,
             (float) norm_bias,
             (float) gate_scale,
@@ -611,15 +634,17 @@ void ple_forward_streams_decode
         );
     };
 
-    if (w_dtype == at::kHalf)
+    auto launch_w = [&] (auto tag_w)
     {
-        if (has_conv) launch(half{}, std::true_type{});
-        else          launch(half{}, std::false_type{});
-    }
-    else
-    {
-        if (has_conv) launch(ple_bfloat16{}, std::true_type{});
-        else          launch(ple_bfloat16{}, std::false_type{});
-    }
+        if (has_conv)
+        {
+            if (save_history) launch(tag_w, std::true_type{}, std::true_type{});
+            else              launch(tag_w, std::true_type{}, std::false_type{});
+        }
+        else
+            launch(tag_w, std::false_type{}, std::false_type{});
+    };
+    if (w_dtype == at::kHalf) launch_w(half{});
+    else                      launch_w(ple_bfloat16{});
     cuda_check(cudaPeekAtLastError());
 }

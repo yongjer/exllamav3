@@ -69,5 +69,6 @@ void ple_forward_streams_decode
     double norm_bias,
     double gate_scale,
     int64_t conv_dilation,
-    double keep_scale
+    double keep_scale,
+    bool save_history = false
 );

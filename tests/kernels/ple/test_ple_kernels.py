@@ -544,3 +544,56 @@ def test_ple_forward_streams_decode_multitok(device, seq, with_conv):
             key_buf, val_buf, eps, 1.0, gate_scale, 1, 1.0,
         )
         torch.testing.assert_close(st_dec, st_ref, rtol = 2e-3, atol = 2e-3)
+
+
+@pytest.mark.parametrize("seq", [1, 3, 8, 12, 16])
+@torch.inference_mode()
+def test_ple_forward_streams_decode_save_history(device, seq):
+    """Speculative verification path (save_history=True, seq <= 16) matches reference & saves rewind history."""
+    H, D, ple_dim, ksize, dilation = 4, 512, 128, 4, 3
+    eps, gate_scale = 1e-6, 1.0 / math.sqrt(D)
+    t = make_ple_inputs(device, 1, seq, H, D, ple_dim, ksize, dilation, True, torch.half, seed = 41 + seq)
+    win = (ksize - 1) * dilation
+    extra = 4
+
+    # Reference via ple_forward_streams
+    st_ref = t["streams"].clone()
+    delta = torch.empty_like(st_ref)
+    conv_stream = torch.empty((1, H * D, win + seq), dtype = torch.half, device = device)
+    ext.ple_forward_streams(
+        st_ref, t["emb"], t["key_w"], t["value_w"],
+        t["norm_key_w"], t["norm_query_w"], t["norm_conv_w"], t["conv_w"],
+        t["conv_state"], eps, gate_scale, dilation, delta, conv_stream,
+    )
+    st_ref.add_(delta)
+
+    # Decode with save_history=False vs save_history=True
+    key_buf = torch.empty((seq, H * D), dtype = torch.half, device = device)
+    val_buf = torch.empty((seq, D), dtype = torch.half, device = device)
+    st_nohist = t["streams"].clone()
+    cs_nohist = t["conv_state"][0].clone()
+    ext.ple_forward_streams_decode(
+        st_nohist, t["emb"], t["key_w"], t["value_w"],
+        t["norm_key_w"], t["norm_query_w"], t["norm_conv_w"], t["conv_w"],
+        cs_nohist, key_buf, val_buf, eps, 1.0, gate_scale, dilation, 1.0, False,
+    )
+
+    st_hist = t["streams"].clone()
+    cs_hist = torch.full((H * D, win + seq + extra), -77.0, dtype = torch.half, device = device)
+    cs_hist[:, :win].copy_(t["conv_state"][0])
+    ext.ple_forward_streams_decode(
+        st_hist, t["emb"], t["key_w"], t["value_w"],
+        t["norm_key_w"], t["norm_query_w"], t["norm_conv_w"], t["conv_w"],
+        cs_hist, key_buf, val_buf, eps, 1.0, gate_scale, dilation, 1.0, True,
+    )
+
+    assert torch.equal(st_hist, st_nohist), "save_history=True diverged from save_history=False"
+    # save_history=True right-aligns [old_state, new_cols] at start = state_cols - (win + seq)
+    start = cs_hist.shape[1] - (win + seq)
+    assert torch.equal(cs_hist[:, start : start + win], t["conv_state"][0]), "pre-step state history mismatch"
+    assert torch.equal(cs_hist[:, -win:], cs_nohist), "updated trailing conv state diverged"
+    torch.testing.assert_close(cs_hist[:, start:].float(), conv_stream[0].float(), rtol = 2 * ULP16, atol = 1e-3)
+    ref = ref_forward_streams(t, eps, gate_scale, dilation)
+    bound = 2 * ULP16 * ref["gated"].abs() + 3 * ULP16 * (ref["conv_abs"] + ref["conv_out"].abs()) + 1e-5
+    err = ((st_hist - t["streams"]).double().cpu() - ref["delta"]).abs()
+    assert (err <= bound).all(), f"save_history delta off by {(err - bound).max().item():.3g}"
