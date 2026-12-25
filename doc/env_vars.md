@@ -655,7 +655,7 @@ Selects the CPU MoE kernel tier:
   - `avx2_sk` / `avx_vnni_sk`: split-K along `k` for small-shape decode work balance on the band-2
     planar layout (automatically evaluated alongside non-split-K in `auto` mode).
 
-### `EXL3_MOE_POOL_SPIN_US` (default: `300`)
+### `EXL3_MOE_POOL_SPIN_US` (default: `4000`, on Linux `300` while other programs compete for the cores)
 
 Wall-clock spin budget in microseconds that CPU MoE worker pool threads spin before parking between
 dispatches (on Linux, transitioning into graduated naps; on Windows, parking via `WaitOnAddress`
