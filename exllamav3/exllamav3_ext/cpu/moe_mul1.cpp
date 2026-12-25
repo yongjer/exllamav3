@@ -313,6 +313,13 @@ struct PaddedCounter
     alignas(64) std::atomic<int> v;
 };
 
+// One worker's part of a decode phase, on its own cache line
+struct alignas(64) WorkerStat
+{
+    int units = 0;
+    float us = 0.0f;
+};
+
 struct ForwardCtx
 {
     const MoeCpuLayer* layer;
@@ -342,6 +349,11 @@ struct ForwardCtx
     int parts[2] = { 1, 1 };
     int units[2] = { 0, 0 };
     PaddedCounter* cursor = nullptr;
+    // Per phase: first unit of each worker's range and the end (num_workers + 1 entries), what each worker did,
+    // and which workers steal (WorkerRates)
+    const int* bounds = nullptr;
+    WorkerStat* stat = nullptr;
+    const uint8_t* steals = nullptr;
 
     int phase = 0;
 };
@@ -358,6 +370,9 @@ struct ForwardArena
     std::vector<int32_t> partials;
     std::unique_ptr<PaddedCounter[]> cursors;
     size_t num_cursors = 0;
+    std::vector<int> bounds;
+    std::unique_ptr<WorkerStat[]> stats;
+    std::vector<uint8_t> steals;
     // Reusable routing buckets & chunk list (eliminates per-layer heap allocations)
     std::vector<std::vector<std::pair<int, float>>> per_expert;
     std::vector<int> touched_experts;
@@ -717,20 +732,89 @@ void forward_phase(void* vctx, int worker, int num_workers)
 // order as the five-phase path, so the results agree bitwise
 inline bool split_k_ok(const MoeCpuMatrix& mat) { return active_tier_desc().supports_split_k(mat); }
 
+// Measured speed of each worker in the two decode phases, relative to the fastest. On hybrid CPUs an E-core takes
+// several times as long per unit as a P-core (3.5x on Raptor Lake), and with equal ranges the E-cores hold up the
+// end of every phase by about as much as they contribute. With clearly unequal workers (mixed) the ranges follow
+// the speeds, and slow workers leave the stealing to the fast ones. Accessed between runs, under g_pool_mutex
+struct WorkerRates
+{
+    static constexpr float MIXED_BELOW = 0.67f;
+    std::vector<float> rel[2];
+    bool mixed = false;
+
+    void resize(int nw)
+    {
+        if (static_cast<int>(rel[0].size()) == nw) return;
+        for (auto& r : rel) r.assign(nw, 1.0f);
+        mixed = false;
+    }
+
+    // Unit counts per worker (n, optional) with the earliest finish; returns that finish in units of the fastest worker
+    float share(int total, int phase, int* n) const
+    {
+        static thread_local std::vector<int> tmp;
+        const std::vector<float>& r = rel[phase];
+        const int nw = static_cast<int>(r.size());
+        if (!n) { tmp.resize(nw); n = tmp.data(); }
+        float sum = 0.0f;
+        for (float v : r) sum += v;
+        int left = total;
+        for (int w = 0; w < nw; ++w) left -= n[w] = static_cast<int>(total / sum * r[w]);
+        for (; left > 0; --left)
+        {
+            int best = 0;
+            for (int w = 1; w < nw; ++w)
+                if ((n[w] + 1) * r[best] < (n[best] + 1) * r[w]) best = w;
+            ++n[best];
+        }
+        for (int w = 0; left < 0; w = (w + 1) % nw)     // float rounding gave out a unit too many
+            if (n[w] > 0) { --n[w]; ++left; }
+        float finish = 0.0f;
+        for (int w = 0; w < nw; ++w) finish = std::max(finish, n[w] / r[w]);
+        return finish;
+    }
+
+    void update(int phase, const WorkerStat* stat)
+    {
+        std::vector<float>& r = rel[phase];
+        const int nw = static_cast<int>(r.size());
+        float fastest = 0.0f;
+        for (int w = 0; w < nw; ++w)
+            if (stat[w].units > 0) fastest = std::max(fastest, stat[w].units / std::max(stat[w].us, 0.1f));
+        if (fastest <= 0.0f) return;
+        float hi = 0.0f;
+        for (int w = 0; w < nw; ++w)
+        {
+            // A worker too slow to be given a unit is not measured: let it drift back until it gets one
+            if (stat[w].units > 0) r[w] += 0.03f * (stat[w].units / std::max(stat[w].us, 0.1f) / fastest - r[w]);
+            else r[w] *= 1.002f;
+            r[w] = std::max(r[w], 0.02f);
+            hi = std::max(hi, r[w]);
+        }
+        for (float& v : r) v /= hi;
+        mixed = false;
+        for (const auto& p : rel)
+            for (float v : p) mixed = mixed || v < MIXED_BELOW;
+    }
+};
+
+WorkerRates g_worker_rates;
+
 // Split-K slices per 8-tile group for a decode phase of `groups` groups on nw workers. Small
 // jobs have fewer groups than workers, or a few more: whole groups would leave workers idle or
 // give some of them one group more than the rest, so each group is split in P slices along k
 // (KSlice), each a sequential run of the group's packed stream, summed exactly by whichever
 // worker completes the group. P minimizes the busiest worker's share, with a small cost per
 // slice
-int decode_parts(int groups, int nw, bool split_ok)
+int decode_parts(int groups, int nw, bool split_ok, const WorkerRates& rates, int phase)
 {
     if (!split_ok) return 1;
     int best_p = 1;
     float best = 1e30f;
     for (int p = 1; p <= 4; p *= 2)
     {
-        const int per_worker = (groups * p + nw - 1) / nw;
+        const float per_worker = rates.mixed ? rates.share(groups * p, phase, nullptr)
+                                             : static_cast<float>((groups * p + nw - 1) / nw);
         const float cost = per_worker * (1.0f / p + 0.03f);
         if (cost < best) { best = cost; best_p = p; }
     }
@@ -745,27 +829,31 @@ void decode_phase(void* vctx, int worker, int num_workers)
     const int I = L.interm_size;
     DecodeScratch& s = DecodeScratch::get(H, I);
 
-    // Units (a group, or one of its P split-K slices, see decode_parts) are split evenly over
-    // the workers as one flat range, each worker taking its own from the front through its
-    // cursor. Then it takes what is left of the others' ranges through theirs: the slowest
+    // Units (a group, or one of its P split-K slices, see decode_parts) are split over the
+    // workers as one flat range, evenly or by speed (WorkerRates), each worker taking its own from the front
+    // through its cursor. Then it takes what is left of the others' ranges through theirs: the slowest
     // worker of a phase is a different one every job (memory-side stragglers), which no static
     // split can balance. A unit's result does not depend on who computes it
     const int P = c.parts[c.phase];
-    const int total = c.units[c.phase];
     PaddedCounter* cur = c.cursor + c.phase * num_workers;
-    auto end_of = [&](int w) { return static_cast<int>(static_cast<int64_t>(total) * (w + 1) / num_workers); };
+    const int* bounds = c.bounds + c.phase * (num_workers + 1);
     auto claim = [&](int w)
     {
-        const int e = end_of(w);
+        const int e = bounds[w + 1];
         if (cur[w].v.load(std::memory_order_relaxed) >= e) return -1;
         const int u = cur[w].v.fetch_add(1, std::memory_order_relaxed);
         return u < e ? u : -1;
     };
     auto run_units = [&](auto&& unit)
     {
-        for (int u; (u = claim(worker)) >= 0;) unit(u);
-        for (int k = 1; k < num_workers; ++k)
-            for (int u; (u = claim((worker + k) % num_workers)) >= 0;) unit(u);
+        const auto t0 = std::chrono::steady_clock::now();
+        int n = 0;
+        for (int u; (u = claim(worker)) >= 0; ++n) unit(u);
+        if (c.steals[worker])
+            for (int k = 1; k < num_workers; ++k)
+                for (int u; (u = claim((worker + k) % num_workers)) >= 0; ++n) unit(u);
+        c.stat[worker].units = n;
+        c.stat[worker].us = std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - t0).count();
     };
 
     if (c.phase == 0)
@@ -1261,8 +1349,10 @@ void forward_layer_raw(
                           && (layer->gates.empty() || split_k_ok(layer->gates[ch.expert]));
             ok_d = ok_d && ch.m == 1 && split_k_ok(layer->downs[ch.expert]);
         }
-        ctx.parts[0] = decode_parts(static_cast<int>(num_grp_gu), nw, ok_gu);
-        ctx.parts[1] = decode_parts(static_cast<int>(num_grp_d), nw, ok_d);
+        WorkerRates& rates = g_worker_rates;
+        rates.resize(nw);
+        ctx.parts[0] = decode_parts(static_cast<int>(num_grp_gu), nw, ok_gu, rates, 0);
+        ctx.parts[1] = decode_parts(static_cast<int>(num_grp_d), nw, ok_d, rates, 1);
         ctx.units[0] = static_cast<int>(num_grp_gu) * ctx.parts[0];
         ctx.units[1] = static_cast<int>(num_grp_d) * ctx.parts[1];
         // Split-K slices' raw accumulators, indexed by unit
@@ -1274,13 +1364,33 @@ void forward_layer_raw(
         if (ar.num_cursors < static_cast<size_t>(2 * nw))
         {
             ar.cursors.reset(new PaddedCounter[2 * nw]);
+            ar.stats.reset(new WorkerStat[nw]);
             ar.num_cursors = 2 * nw;
         }
+        ar.bounds.resize(2 * (nw + 1));
+        ar.steals.assign(nw, 1);
         for (int ph = 0; ph < 2; ++ph)
+        {
+            int* b = ar.bounds.data() + ph * (nw + 1);
+            if (rates.mixed)
+            {
+                rates.share(ctx.units[ph], ph, b + 1);
+                b[0] = 0;
+                for (int w = 0; w < nw; ++w) b[w + 1] += b[w];
+            }
+            else
+                for (int w = 0; w <= nw; ++w)
+                    b[w] = static_cast<int>(static_cast<int64_t>(ctx.units[ph]) * w / nw);
             for (int w = 0; w < nw; ++w)
-                ar.cursors[ph * nw + w].v.store(
-                    static_cast<int>(static_cast<int64_t>(ctx.units[ph]) * w / nw), std::memory_order_relaxed);
+            {
+                ar.cursors[ph * nw + w].v.store(b[w], std::memory_order_relaxed);
+                if (rates.mixed && rates.rel[ph][w] < WorkerRates::MIXED_BELOW) ar.steals[w] = 0;
+            }
+        }
         ctx.cursor = ar.cursors.get();
+        ctx.bounds = ar.bounds.data();
+        ctx.stat = ar.stats.get();
+        ctx.steals = ar.steals.data();
     }
 
     const int num_phases = decode ? 2 : (rows == 1 ? 5 : 6);
@@ -1314,6 +1424,7 @@ void forward_layer_raw(
         {
             g_pool.run(phase_fn, &ctx, n_run);
         }
+        if (decode) g_worker_rates.update(phase, ctx.stat);
     }
     if (prof && ++prof_jobs % 512 == 0)
     {

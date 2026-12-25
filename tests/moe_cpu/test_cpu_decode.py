@@ -58,3 +58,34 @@ def test_decode_finish_matches_batch(activation, bias, cpu_runtime):
                 torch.testing.assert_close(out[0], reference[0], rtol = 5e-4, atol = 2e-5)
     finally:
         ext.exl3_moe_cpu_free_layer(handle)
+
+
+def test_work_split_does_not_change_results(cpu_runtime):
+    # The ranges follow the measured speed of each worker (hybrid CPUs), so who computes what changes from job to job
+    gen = torch.Generator().manual_seed(7)
+    hidden, intermediate, experts = 1024, 512, 6
+    swizzled = len(swizzle_layouts()) > 1
+
+    def matrices(k, n):
+        ts = [torch.randint(-32768, 32767, (k // 16, n // 16, 64), dtype = torch.int16, generator = gen)
+              for _ in range(experts)]
+        return ([swizzle(t) if swizzled else t for t in ts],
+                [(torch.randn(k, generator = gen) * 0.015).half() for _ in range(experts)],
+                [torch.randn(n, generator = gen).half() for _ in range(experts)])
+
+    g, u, d = matrices(hidden, intermediate), matrices(hidden, intermediate), matrices(intermediate, hidden)
+    handle = ext.exl3_moe_cpu_make_layer(*g, *u, *d, [], [], [], 0, 1.0, 0.0, int(swizzled))
+    try:
+        for rows in (1, 4):
+            x = torch.randn(rows, hidden, generator = gen).half()
+            sel = torch.randint(-1, experts, (rows, 4), generator = gen)
+            weights = torch.rand(rows, 4, generator = gen).half()
+            reference = torch.empty(rows, hidden)
+            ext.exl3_moe_cpu_forward(handle, x, sel, weights, reference, 1)
+            for threads in (3, 14):
+                for _ in range(150):
+                    out = torch.full((rows, hidden), float("nan"))
+                    ext.exl3_moe_cpu_forward(handle, x, sel, weights, out, threads)
+                    torch.testing.assert_close(out, reference, rtol = 5e-4, atol = 2e-5)
+    finally:
+        ext.exl3_moe_cpu_free_layer(handle)
