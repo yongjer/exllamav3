@@ -221,10 +221,12 @@ void Pool::worker_loop(int idx, uint64_t seen)
     // Intel P-cores and ~65 on Zen 4/5, but only ~5-15 cycles on hybrid E-cores where a fixed
     // 65536-iteration spin parks in ~0.2 ms and triggers an OS wake-up on every layer. Clock
     // sampling starts only after 4096 PAUSEs so hot intra-layer phase transitions pay zero
-    // clock-read overhead. EXL3_MOE_POOL_SPIN_US overrides (default 4000 us).
+    // clock-read overhead. The budget covers the GPU's part of a layer and not much more: spinning is
+    // paid from the thread's fair share of the CPU, and on a loaded machine a pool that spins all
+    // the time has none left when a job arrives. EXL3_MOE_POOL_SPIN_US overrides (default 300 us).
     static const auto spin_budget = [] {
         const char* e = std::getenv("EXL3_MOE_POOL_SPIN_US");
-        const long long v = e ? std::atoll(e) : 4000;
+        const long long v = e ? std::atoll(e) : 300;
         return std::chrono::microseconds(v > 0 ? v : 0);
     }();
     std::chrono::steady_clock::time_point spin_start{};
